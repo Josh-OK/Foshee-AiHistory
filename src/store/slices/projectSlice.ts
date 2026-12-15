@@ -538,13 +538,17 @@ export const createProjectSlice: StateCreator<
       const previouslyLoadedProjects = get().projects.filter((project) =>
         scanProviders.includes(getProviderId(project.provider))
       );
-      const loadedProviders = new Set<ProviderId>();
       const projectsByProvider = new Map<ProviderId, ClaudeProject[]>();
       const providerErrors: string[] = [];
 
+      // Tauri can deliver many provider replies in a single frame. Render the
+      // first result immediately, then sort and publish at most once per frame.
+      let pendingFrame: number | undefined;
       const publishPartialResults = () => {
+        pendingFrame = undefined;
+        if (!owner.ownsData()) return;
         const pendingPreviousProjects = previouslyLoadedProjects.filter(
-          (project) => !loadedProviders.has(getProviderId(project.provider))
+          (project) => !projectsByProvider.has(getProviderId(project.provider))
         );
         const loadedProjects = Array.from(projectsByProvider.values()).flat();
         set({
@@ -565,9 +569,13 @@ export const createProjectSlice: StateCreator<
               settings,
             });
             if (!owner.ownsData()) return;
-            loadedProviders.add(provider);
             projectsByProvider.set(provider, providerProjects);
-            publishPartialResults();
+            if (projectsByProvider.size === scanProviders.length) return;
+            if (projectsByProvider.size === 1) {
+              publishPartialResults();
+            } else {
+              pendingFrame ??= requestAnimationFrame(publishPartialResults);
+            }
           } catch (scanError) {
             const message = scanError instanceof Error
               ? scanError.message
@@ -580,6 +588,9 @@ export const createProjectSlice: StateCreator<
         })
       );
 
+      // A hidden webview may pause frames. Always commit the final list now.
+      if (pendingFrame !== undefined) cancelAnimationFrame(pendingFrame);
+      if (!owner.ownsData()) return;
       const duration = performance.now() - start;
       const projects = sortProjectsByLastModified(
         Array.from(projectsByProvider.values()).flat()
@@ -589,7 +600,6 @@ export const createProjectSlice: StateCreator<
           `[Frontend] scanProjects: ${projects.length}개 프로젝트, ${duration.toFixed(1)}ms`
         );
       }
-      if (!owner.ownsData()) return;
       set({ projects, projectsScanned: true });
       if (
         projects.length === 0 &&

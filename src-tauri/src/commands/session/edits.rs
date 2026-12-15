@@ -1,6 +1,7 @@
 //! File edit and restore functions
 
-use crate::commands::stats::session_files;
+use super::index_cache::IndexCache;
+use crate::commands::stats::session_files::{self, FileVersion};
 use crate::models::{ClaudeMessage, EditContentKind, RawLogEntry, RecentFileEdit};
 use crate::providers;
 use crate::utils::find_line_ranges;
@@ -9,6 +10,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditsProvider {
@@ -133,26 +135,62 @@ fn apply_edit(content: &str, old_str: &str, new_str: &str, replace_all: bool) ->
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditRead {
+    List,
+    Restore,
+}
+
+/// Only log locations and the directory tally. Even for a warm page, file
+/// contents come from a freshly validated handle. Restore checks every row.
+struct EditLines {
+    ranges: Vec<(usize, usize)>,
+    cwd_counts: HashMap<String, usize>,
+}
+
+type EditCache = IndexCache<FileVersion, Arc<EditLines>>;
+static EDIT_INDEX: LazyLock<Mutex<EditCache>> =
+    LazyLock::new(|| Mutex::new(IndexCache::new(4096, 8 * 1024 * 1024)));
+
 /// Process a single session file and extract edit information. `root` is
 /// the canonical project folder: the file is read inside it only
 /// (`session_files::open_session_file`).
 #[allow(unsafe_code)] // Required for mmap performance optimization
-fn process_session_file_for_edits(file_path: &Path, root: &Path) -> Option<SessionEditsResult> {
-    let (file, _) = session_files::open_session_file(file_path, root).ok()?;
+fn process_session_file_for_edits(
+    file_path: &Path,
+    root: &Path,
+    purpose: EditRead,
+) -> Option<SessionEditsResult> {
+    let (file, meta) = session_files::open_session_file(file_path, root).ok()?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
     // for the duration of the mmap's lifetime. Session files are append-only.
     let mmap = unsafe { Mmap::map(&file) }.ok()?;
 
-    let mut edits: Vec<RecentFileEdit> = Vec::with_capacity(16);
-    let mut cwd_counts: HashMap<String, usize> = HashMap::new();
-
-    // Use SIMD-accelerated line detection
-    let line_ranges = find_line_ranges(&mmap);
-
-    for (start, end) in line_ranges {
-        // simd-json requires mutable slice
-        let mut line_bytes = mmap[start..end].to_vec();
+    let key = if purpose == EditRead::List && meta.len() == mmap.len() as u64 {
+        FileVersion::opened(&file, &meta)
+    } else {
+        None
+    };
+    let cached = key.and_then(|version| EDIT_INDEX.lock().ok()?.get(&version).cloned());
+    let mut edits = Vec::new();
+    let mut cwd_counts = cached
+        .as_ref()
+        .map(|v| v.cwd_counts.clone())
+        .unwrap_or_default();
+    let mut edit_ranges = Vec::new();
+    let all_ranges;
+    let ranges = if let Some(index) = &cached {
+        &index.ranges
+    } else {
+        all_ranges = find_line_ranges(&mmap);
+        &all_ranges
+    };
+    let mut line_bytes = Vec::new();
+    for &(start, end) in ranges {
+        let before = edits.len();
+        line_bytes.clear();
+        line_bytes.extend_from_slice(&mmap[start..end]);
 
         let log_entry: RawLogEntry = match simd_json::serde::from_slice(&mut line_bytes) {
             Ok(entry) => entry,
@@ -168,8 +206,13 @@ fn process_session_file_for_edits(file_path: &Path, root: &Path) -> Option<Sessi
         let cwd = log_entry.cwd.clone();
 
         // Track cwd frequency to determine project directory
-        if let Some(cwd_path) = cwd.as_ref() {
-            *cwd_counts.entry(cwd_path.clone()).or_insert(0) += 1;
+        if cached.is_none() {
+            if let Some(cwd_path) = cwd.as_ref() {
+                *cwd_counts.entry(cwd_path.clone()).or_insert(0) += 1;
+            }
+        }
+        if log_entry.tool_use_result.is_none() && log_entry.tool_use.is_none() {
+            continue;
         }
 
         // Process tool use results for Edit and Write operations
@@ -313,8 +356,28 @@ fn process_session_file_for_edits(file_path: &Path, root: &Path) -> Option<Sessi
                 }
             }
         }
+        if edits.len() > before && cached.is_none() && key.is_some() {
+            edit_ranges.push((start, end));
+        }
     }
 
+    if let Some(version) =
+        key.filter(|v| cached.is_none() && FileVersion::current(&file) == Some(*v))
+    {
+        let bytes = edit_ranges.capacity() * std::mem::size_of::<(usize, usize)>()
+            + cwd_counts.capacity() * std::mem::size_of::<(String, usize)>()
+            + cwd_counts.keys().map(String::len).sum::<usize>();
+        if let Ok(mut index) = EDIT_INDEX.lock() {
+            index.put(
+                version,
+                Arc::new(EditLines {
+                    ranges: edit_ranges,
+                    cwd_counts: cwd_counts.clone(),
+                }),
+                bytes,
+            );
+        }
+    }
     Some(SessionEditsResult { edits, cwd_counts })
 }
 
@@ -1023,7 +1086,7 @@ fn get_recent_edits_blocking(
     };
     let grouping = EditsGrouping::from_param(grouping.as_deref());
     let (all_edits, project_cwd) =
-        collect_all_recent_edits(&project_path, session_file_path.as_deref())?;
+        collect_all_recent_edits(&project_path, session_file_path.as_deref(), EditRead::List)?;
 
     Ok(paginate_recent_edits(
         all_edits,
@@ -1043,6 +1106,7 @@ fn get_recent_edits_blocking(
 fn collect_all_recent_edits(
     project_path: &str,
     session_file_path: Option<&str>,
+    purpose: EditRead,
 ) -> Result<(Vec<RecentFileEdit>, Option<String>), String> {
     let provider = detect_project_provider(project_path);
     if provider == EditsProvider::NotRecorded {
@@ -1067,7 +1131,7 @@ fn collect_all_recent_edits(
     let file_results: Vec<SessionEditsResult> = match &project_root {
         Ok(root) => session_files
             .par_iter()
-            .filter_map(|path| process_session_file_for_edits(path, root))
+            .filter_map(|path| process_session_file_for_edits(path, root, purpose))
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -1116,7 +1180,7 @@ fn recorded_edits_of(
     file_path: &str,
 ) -> Result<Vec<RecentFileEdit>, String> {
     let wanted = file_identity(file_path);
-    let (edits, _) = collect_all_recent_edits(project_path, session_file_path)?;
+    let (edits, _) = collect_all_recent_edits(project_path, session_file_path, EditRead::Restore)?;
     Ok(edits
         .into_iter()
         .filter(|edit| file_identity(&edit.file_path) == wanted)
@@ -1374,7 +1438,7 @@ mod tests {
             create_test_jsonl_file(&dir, "s.jsonl", &format!("{single}\n{multi}\n{not_all}\n"));
 
         let root = dir.path().canonicalize().unwrap();
-        let result = process_session_file_for_edits(&path, &root).unwrap();
+        let result = process_session_file_for_edits(&path, &root, EditRead::List).unwrap();
         let after = |file: &str| {
             result
                 .edits
@@ -1408,6 +1472,57 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn edit_pages_skip_non_edits_but_restore_always_reads_the_current_log() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("test.txt");
+        let write = write_record("u1", "s", "2026-01-01T00:00:00Z", &root, &target);
+        let other = serde_json::json!({"type":"user","cwd":root,"sessionId":"s"});
+        let path = create_test_jsonl_file(&dir, "s.jsonl", &format!("{other}\n{write}\n{other}\n"));
+        let read = || process_session_file_for_edits(&path, &root, EditRead::List).unwrap();
+        for _ in 0..2 {
+            let result = read();
+            assert_eq!(result.edits.len(), 1);
+            assert_eq!(result.cwd_counts.values().sum::<usize>(), 3);
+        }
+        let key = FileVersion::at(&path).unwrap();
+        {
+            let mut index = EDIT_INDEX.lock().unwrap();
+            assert_eq!(index.get(&key).unwrap().ranges.len(), 1);
+            // An incomplete index must never affect restore authorization.
+            index.put(
+                key,
+                Arc::new(EditLines {
+                    ranges: Vec::new(),
+                    cwd_counts: HashMap::new(),
+                }),
+                0,
+            );
+        }
+        assert_eq!(
+            recorded_edits_of(root.to_str().unwrap(), None, target.to_str().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&path).unwrap(),
+            "{write}"
+        )
+        .unwrap();
+        assert_eq!(read().edits.len(), 2);
+        fs::write(&path, format!("{other}\n")).unwrap();
+        assert!(read().edits.is_empty());
+        assert!(
+            recorded_edits_of(root.to_str().unwrap(), None, target.to_str().unwrap())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Two sessions in one project. Session A touches `alpha.txt` twice and

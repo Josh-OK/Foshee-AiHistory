@@ -331,10 +331,23 @@ pub struct ToolUseResultSource {
 /// (#771). Other providers use the post-merge message index space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessagePage {
+    /// Only supplied for a single indexed Claude transcript. Clients without
+    /// a matching revision continue to reload the full requested window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<MessageRevision>,
     pub messages: Vec<ClaudeMessage>,
     pub total_count: usize,
     pub has_more: bool,
     pub next_offset: usize,
+}
+
+/// Opaque per-index identifiers. No message data or file paths on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRevision {
+    pub id: String,
+    /// Set only after verifying all previous bytes and a complete last line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appended_to: Option<String>,
 }
 
 #[cfg(test)]
@@ -563,6 +576,7 @@ mod tests {
     #[test]
     fn test_message_page_serialization() {
         let page = MessagePage {
+            revision: None,
             messages: vec![],
             total_count: 100,
             has_more: true,

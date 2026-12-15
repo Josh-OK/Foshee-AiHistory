@@ -1,11 +1,10 @@
 //! Session search functions
 
-use crate::commands::stats::session_files;
+use super::index_cache::IndexCache;
+use crate::commands::stats::session_files::{self, FileVersion};
 use crate::models::{ClaudeMessage, RawLogEntry};
-use crate::utils::find_line_ranges;
 use aho_corasick::AhoCorasick;
 use chrono::{DateTime, Utc};
-use lru::LruCache;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -13,83 +12,98 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
-use uuid::Uuid;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Initial buffer capacity for JSON parsing (4KB covers most messages)
 const PARSE_BUFFER_INITIAL_CAPACITY: usize = 4096;
 
-/// Initial capacity for search results (most searches find few matches)
-const SEARCH_RESULTS_INITIAL_CAPACITY: usize = 8;
-
 /// LRU cache capacity — distinct (`claude_path`, query) pairs.
 const SEARCH_CACHE_CAPACITY: usize = 64;
 
-/// Upper bound on cached raw matches per query entry; a query matching huge
-/// portions of the corpus is computed but not stored, keeping worst-case
-/// memory bounded.
+// A query matching long tool outputs must not pin a copy of every payload.
+// Bound both hit count and estimated retained bytes across *all* queries.
 const MAX_CACHED_MATCHES_PER_QUERY: usize = 10_000;
+const MAX_CACHED_SEARCH_BYTES: usize = 32 * 1024 * 1024;
 
 static ERROR_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| build_matcher("error"));
-static SEARCH_CACHE: LazyLock<Mutex<LruCache<u64, CachedQuerySearch>>> = LazyLock::new(|| {
-    Mutex::new(LruCache::new(
-        NonZeroUsize::new(SEARCH_CACHE_CAPACITY).expect("non-zero"),
+static SEARCH_CACHE: LazyLock<Mutex<IndexCache<u64, CachedQuerySearch>>> = LazyLock::new(|| {
+    Mutex::new(IndexCache::new(
+        SEARCH_CACHE_CAPACITY,
+        MAX_CACHED_SEARCH_BYTES,
     ))
 });
 
-/// (size, mtime) identity of a session file, captured BEFORE scanning so a
-/// concurrent append can never be cached under a newer signature (worst
-/// case: an unnecessary re-scan on the next call). Same validation scheme as
-/// `stats::cache`, kept separate on purpose — the two caches must not couple.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileSignature {
-    size: u64,
-    mtime: Option<SystemTime>,
+/// No content, tool inputs, or result bodies. The original generated ID and
+/// date must survive re-reading records without an explicit UUID/timestamp.
+struct SearchHit {
+    range: (usize, usize),
+    uuid: String,
+    session_id: String,
+    timestamp: String,
+    message_type: String,
+    tool_calls: bool,
+    errors: OnceLock<bool>,
+    file_changes: bool,
 }
 
-impl FileSignature {
-    fn of(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
-        Some(Self {
-            size: metadata.len(),
-            mtime: metadata.modified().ok(),
-        })
+impl SearchHit {
+    fn new(range: (usize, usize), message: ClaudeMessage, check_errors: bool) -> Self {
+        Self {
+            range,
+            tool_calls: has_tool_calls(&message),
+            errors: if check_errors {
+                OnceLock::from(has_errors(&message))
+            } else {
+                OnceLock::new()
+            },
+            file_changes: has_file_changes(&message),
+            uuid: message.uuid,
+            session_id: message.session_id,
+            timestamp: message.timestamp,
+            message_type: message.message_type,
+        }
+    }
+
+    fn string_bytes(&self) -> usize {
+        self.uuid.capacity()
+            + self.session_id.capacity()
+            + self.timestamp.capacity()
+            + self.message_type.capacity()
     }
 }
 
-/// Raw (unfiltered, untruncated) matches of one query in one file, valid
-/// while the file's signature is unchanged.
-#[derive(Clone)]
 struct FileMatches {
-    signature: FileSignature,
-    matches: Arc<Vec<ClaudeMessage>>,
+    version: Option<FileVersion>,
+    hits: Vec<SearchHit>,
+    bytes: usize,
 }
 
-/// Per-file match sets for one (`claude_path`, query) pair. Filters and limit
-/// are applied at serve time, so one entry answers every filter/limit
-/// combination for its query.
+type MatchMap = HashMap<PathBuf, Arc<FileMatches>>;
 struct CachedQuerySearch {
-    files: HashMap<PathBuf, FileMatches>,
+    files: MatchMap,
+    bytes: usize,
 }
 
-/// Drop one file's cached matches from every cached query.
-///
-/// Needed for the session-rename commands, which REWRITE a session file via
-/// temp+rename: a rewrite can produce the same byte size within the mtime
-/// resolution window, which the `(size, mtime)` signature cannot distinguish
-/// (append-only growth always changes the size, so the watcher path needs no
-/// such hook). Hashing content instead would cost a full read per file per
-/// search — defeating the cache — so targeted eviction at the rewrite site is
-/// the cheap, precise fix.
+impl CachedQuerySearch {
+    fn new(files: MatchMap) -> Self {
+        let bytes = files.capacity() * size_of::<(PathBuf, Arc<FileMatches>)>()
+            + files
+                .iter()
+                .map(|(path, file)| path.capacity() + file.bytes)
+                .sum::<usize>();
+        Self { files, bytes }
+    }
+}
+
+/// Explicitly invalidate rewrites, including those on filesystems with
+/// coarse timestamp resolution. Removing hits can only lower the estimate.
 pub fn evict_file_from_search_cache(path: &Path) {
     let Ok(mut cache) = SEARCH_CACHE.lock() else {
         return;
     };
     let canonical = path.canonicalize().ok();
-    for (_, entry) in cache.iter_mut() {
+    for entry in cache.values_mut() {
         entry.files.remove(path);
         if let Some(ref canonical) = canonical {
             entry.files.remove(canonical);
@@ -100,7 +114,7 @@ pub fn evict_file_from_search_cache(path: &Path) {
 fn cache_key(claude_path: &str, query: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     claude_path.hash(&mut hasher);
-    query.to_lowercase().hash(&mut hasher);
+    query.to_ascii_lowercase().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -162,141 +176,139 @@ fn raw_line_may_match(raw: &[u8], matcher: &AhoCorasick) -> bool {
     matcher.is_match(raw) || !unicode_escapes_only_produce_controls(raw)
 }
 
-/// Search for messages matching the query in a single file
-///
-/// Uses a reusable buffer to avoid repeated heap allocations during JSON parsing.
-/// Accepts a pre-built `AhoCorasick` matcher to avoid rebuilding per file.
-/// `root` is the canonical `projects/` folder the file was found under: the
-/// file is read inside it only (`session_files::open_session_file`).
-/// With `prefilter_raw_lines` (only pass `raw_prefilter_is_sound(query)`),
-/// lines that provably cannot match are skipped before the costly parse.
-#[allow(unsafe_code)] // Required for mmap performance optimization
-fn search_in_file(
-    file_path: &PathBuf,
-    root: &Path,
-    projects_path: &Path,
-    matcher: &AhoCorasick,
-    prefilter_raw_lines: bool,
-) -> Vec<ClaudeMessage> {
-    let project_dir = file_path
+/// Project identity is common to all lines, including nested subagents.
+fn project_for_file(file_path: &Path, projects_path: &Path) -> (Option<String>, Option<String>) {
+    let dir = file_path
         .strip_prefix(projects_path)
         .ok()
         .and_then(|relative| relative.parent())
         .and_then(|parent| parent.components().next())
         .map(|name| projects_path.join(name.as_os_str()));
-    let project_name = project_dir
-        .as_ref()
-        .and_then(|path| path.file_name())
-        .map(|name| name.to_string_lossy().to_string());
-    let project_path = project_dir.map(|path| path.to_string_lossy().to_string());
+    let name = dir
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|s| s.to_string_lossy().into_owned());
+    (dir.map(|p| p.to_string_lossy().into_owned()), name)
+}
 
-    let Ok((file, _)) = session_files::open_session_file(file_path, root) else {
-        return Vec::new();
-    };
-
-    // SAFETY: We're only reading the file, and the file handle is kept open
-    // for the duration of the mmap's lifetime. Session files are append-only.
-    let mmap = match unsafe { Mmap::map(&file) } {
-        Ok(m) => m,
-        Err(_) => return Vec::new(),
-    };
-
-    // Use SIMD-accelerated line detection
-    let line_ranges = find_line_ranges(&mmap);
-
-    let mut results = Vec::with_capacity(SEARCH_RESULTS_INITIAL_CAPACITY);
-
-    // Reusable buffer for simd-json parsing (requires mutable slice)
-    // This avoids heap allocation per line
-    let mut parse_buffer = Vec::with_capacity(PARSE_BUFFER_INITIAL_CAPACITY);
-
-    for (line_num, (start, end)) in line_ranges.iter().enumerate() {
-        let raw_line = &mmap[*start..*end];
-        if prefilter_raw_lines && !raw_line_may_match(raw_line, matcher) {
-            continue;
-        }
-
-        // Reuse buffer instead of allocating new Vec each iteration
-        parse_buffer.clear();
-        parse_buffer.extend_from_slice(raw_line);
-
-        let mut log_entry: RawLogEntry = match simd_json::serde::from_slice(&mut parse_buffer) {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        log_entry.promote_queued_prompt();
-
-        if log_entry.message_type != "user" && log_entry.message_type != "assistant" {
-            continue;
-        }
-
-        // Owned, so a match moves its fields instead of cloning them.
-        let message_content = match log_entry.message {
-            Some(mc) => mc,
-            None => continue,
-        };
-
-        // Use aho-corasick for case-insensitive matching without heap allocation
-        let content_matches = match &message_content.content {
-            serde_json::Value::String(s) => matcher.is_match(s),
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                search_in_value(&message_content.content, matcher)
-            }
-            _ => false,
-        };
-
-        // Also search the tool-call payloads. The in-session FlexSearch index
-        // covers `toolUseResult` (file contents, command stdout/stderr) and tool
-        // names, so global search must too — otherwise a query that only appears
-        // in a tool result is found inside a conversation but missed by the
-        // global search (issue #394). `search_in_value` already recurses every
-        // nested string (e.g. `toolUseResult.file.content`, `.stdout`).
-        let matches = content_matches
-            || log_entry
-                .tool_use_result
-                .as_ref()
-                .is_some_and(|v| search_in_value(v, matcher))
-            || log_entry
-                .tool_use
-                .as_ref()
-                .is_some_and(|v| search_in_value(v, matcher));
-
-        if !matches {
-            continue;
-        }
-
-        let claude_message = ClaudeMessage {
-            uuid: log_entry
-                .uuid
-                .unwrap_or_else(|| format!("{}-line-{}", Uuid::new_v4(), line_num + 1)),
-            parent_uuid: log_entry.parent_uuid,
-            session_id: log_entry
-                .session_id
-                .unwrap_or_else(|| "unknown-session".to_string()),
-            timestamp: log_entry
-                .timestamp
-                .unwrap_or_else(|| Utc::now().to_rfc3339()),
-            message_type: log_entry.message_type,
-            content: Some(message_content.content),
-            project_name: project_name.clone(),
-            project_path: project_path.clone(),
-            tool_use: log_entry.tool_use,
-            // Search retains legacy null-as-absent semantics; the load API preserves raw null.
-            tool_use_result: log_entry.tool_use_result.filter(|value| !value.is_null()),
-            is_sidechain: log_entry.is_sidechain,
-            usage: message_content.usage,
-            role: Some(message_content.role),
-            model: message_content.model,
-            stop_reason: message_content.stop_reason,
-            cost_usd: log_entry.cost_usd,
-            duration_ms: log_entry.duration_ms,
-            message_id: message_content.id,
-            ..Default::default()
-        };
-        results.push(claude_message);
+/// The scanner and the final page decoder use the same mapping, including
+/// queued prompts and the legacy treatment of null tool results (#394).
+fn decode_match(
+    raw: &mut [u8],
+    matcher: &AhoCorasick,
+    missing_id: impl FnOnce() -> String,
+) -> Option<ClaudeMessage> {
+    let mut entry: RawLogEntry = simd_json::serde::from_slice(raw).ok()?;
+    entry.promote_queued_prompt();
+    if !matches!(entry.message_type.as_str(), "user" | "assistant") {
+        return None;
     }
+    let message = entry.message?;
+    if !(search_in_value(&message.content, matcher)
+        || entry
+            .tool_use_result
+            .as_ref()
+            .is_some_and(|v| search_in_value(v, matcher))
+        || entry
+            .tool_use
+            .as_ref()
+            .is_some_and(|v| search_in_value(v, matcher)))
+    {
+        return None;
+    }
+    Some(ClaudeMessage {
+        uuid: entry.uuid.unwrap_or_else(missing_id),
+        parent_uuid: entry.parent_uuid,
+        session_id: entry
+            .session_id
+            .unwrap_or_else(|| "unknown-session".to_string()),
+        timestamp: entry.timestamp.unwrap_or_else(|| Utc::now().to_rfc3339()),
+        message_type: entry.message_type,
+        content: Some(message.content),
+        tool_use: entry.tool_use,
+        tool_use_result: entry.tool_use_result.filter(|value| !value.is_null()),
+        is_sidechain: entry.is_sidechain,
+        usage: message.usage,
+        role: Some(message.role),
+        model: message.model,
+        stop_reason: message.stop_reason,
+        cost_usd: entry.cost_usd,
+        duration_ms: entry.duration_ms,
+        message_id: message.id,
+        ..Default::default()
+    })
+}
 
-    results
+/// Collect offsets for the entire query so changes of filters and page size
+/// can reuse the scan. A failed open is never cached as an empty result.
+#[allow(unsafe_code)]
+fn search_in_file(
+    file_path: &Path,
+    root: &Path,
+    matcher: &AhoCorasick,
+    prefilter_raw_lines: bool,
+    check_errors: bool,
+) -> Option<Arc<FileMatches>> {
+    let (file, meta) = session_files::open_session_file(file_path, root).ok()?;
+    let version = FileVersion::opened(&file, &meta);
+    // SAFETY: short-lived read-only mapping of an append-only transcript.
+    let data = unsafe { Mmap::map(&file) }.ok()?;
+    let mut buffer = Vec::with_capacity(PARSE_BUFFER_INITIAL_CAPACITY);
+    let mut hits = Vec::new();
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', &data).chain([data.len()]) {
+        let raw = &data[start..end];
+        if !raw.is_empty() && (!prefilter_raw_lines || raw_line_may_match(raw, matcher)) {
+            buffer.clear();
+            buffer.extend_from_slice(raw);
+            if let Some(message) = decode_match(&mut buffer, matcher, || {
+                super::load::derived_message_id(file_path, start, raw)
+            }) {
+                hits.push(SearchHit::new((start, end), message, check_errors));
+            }
+        }
+        start = end + 1;
+    }
+    let bytes = size_of::<FileMatches>()
+        + hits.capacity() * size_of::<SearchHit>()
+        + hits.iter().map(SearchHit::string_bytes).sum::<usize>();
+    Some(Arc::new(FileMatches {
+        version,
+        hits,
+        bytes,
+    }))
+}
+
+/// Reopen through the validated reader even on a cache hit. A changed
+/// version or bad range triggers a fresh search, never a stale payload.
+#[allow(unsafe_code)]
+fn visit_selected<'a>(
+    path: &Path,
+    root: &Path,
+    projects_path: &Path,
+    matcher: &AhoCorasick,
+    version: Option<FileVersion>,
+    selected: impl IntoIterator<Item = (usize, &'a SearchHit)>,
+    mut visit: impl FnMut(usize, ClaudeMessage),
+) -> Option<()> {
+    let (file, meta) = session_files::open_session_file(path, root).ok()?;
+    if FileVersion::opened(&file, &meta) != version {
+        return None;
+    }
+    // SAFETY: regular append-only transcript, mapped for this page only.
+    let data = unsafe { Mmap::map(&file) }.ok()?;
+    let (project_path, project_name) = project_for_file(path, projects_path);
+    let mut buffer = Vec::with_capacity(PARSE_BUFFER_INITIAL_CAPACITY);
+    for (slot, hit) in selected {
+        buffer.clear();
+        buffer.extend_from_slice(data.get(hit.range.0..hit.range.1)?);
+        let mut message = decode_match(&mut buffer, matcher, || hit.uuid.clone())?;
+        message.timestamp.clone_from(&hit.timestamp);
+        message.project_path.clone_from(&project_path);
+        message.project_name.clone_from(&project_name);
+        visit(slot, message);
+    }
+    Some(())
 }
 
 /// Default limit for search results
@@ -532,16 +544,31 @@ impl<'a> SearchFilters<'a> {
         }
     }
 
+    pub(crate) fn unrestricted() -> Self {
+        Self::parse(&serde_json::Value::Null)
+    }
+
+    /// Preflight only when the provider already knows the exact message
+    /// session id. Some file names and database locators differ from it.
+    pub(crate) fn matches_session(&self, session_id: &str) -> bool {
+        self.session_ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(session_id))
+    }
+
     /// True when no filter is set, so every hit is in scope.
     pub(crate) fn is_unrestricted(&self) -> bool {
         self.message_type.is_none()
-            && self.projects.is_none()
-            && self.project_paths.is_none()
+            && !self.has_project_filter()
             && self.session_ids.is_none()
             && self.has_tool_calls.is_none()
             && self.has_errors.is_none()
             && self.has_file_changes.is_none()
             && matches!(self.date_range, DateRangeFilter::Any)
+    }
+
+    pub(crate) fn has_project_filter(&self) -> bool {
+        self.projects.is_some() || self.project_paths.is_some()
     }
 
     pub(crate) fn matches_project(&self, path: Option<&str>, name: Option<&str>) -> bool {
@@ -568,39 +595,47 @@ impl<'a> SearchFilters<'a> {
 
     /// Message-specific criteria, for callers that already checked the project.
     pub(crate) fn matches_message(&self, message: &ClaudeMessage) -> bool {
-        if let Some(message_type) = self.message_type {
-            if message.message_type != message_type {
-                return false;
-            }
-        }
-        if let Some(session_ids) = &self.session_ids {
-            if !session_ids.contains(message.session_id.as_str()) {
-                return false;
-            }
-        }
+        self.matches_session(&message.session_id) && self.matches_message_fields(message)
+    }
 
-        if let Some(has_tool_calls_filter) = self.has_tool_calls {
-            if has_tool_calls(message) != has_tool_calls_filter {
-                return false;
-            }
-        }
+    /// For logs whose final session ID can arrive after the last message.
+    /// Callers must apply `matches_session` before publishing any of these hits.
+    pub(crate) fn matches_message_fields(&self, message: &ClaudeMessage) -> bool {
+        self.matches_metadata(&message.message_type, &message.timestamp)
+            && self
+                .has_tool_calls
+                .is_none_or(|flag| flag == has_tool_calls(message))
+            && self
+                .has_errors
+                .is_none_or(|flag| flag == has_errors(message))
+            && self
+                .has_file_changes
+                .is_none_or(|flag| flag == has_file_changes(message))
+    }
 
-        if let Some(has_errors_filter) = self.has_errors {
-            if has_errors(message) != has_errors_filter {
-                return false;
-            }
-        }
+    fn matches_hit(&self, hit: &SearchHit) -> bool {
+        self.matches_session(&hit.session_id)
+            && self.matches_metadata(&hit.message_type, &hit.timestamp)
+            && self
+                .has_tool_calls
+                .is_none_or(|flag| flag == hit.tool_calls)
+            && self
+                .has_errors
+                .is_none_or(|flag| hit.errors.get() == Some(&flag))
+            && self
+                .has_file_changes
+                .is_none_or(|flag| flag == hit.file_changes)
+    }
 
-        if let Some(has_file_changes_filter) = self.has_file_changes {
-            if has_file_changes(message) != has_file_changes_filter {
-                return false;
-            }
+    fn matches_metadata(&self, message_type: &str, timestamp: &str) -> bool {
+        if self.message_type.is_some_and(|kind| kind != message_type) {
+            return false;
         }
 
         match self.date_range {
             DateRangeFilter::Any => {}
             DateRangeFilter::Within(start_at, end_at) => {
-                let message_ts = DateTime::parse_from_rfc3339(&message.timestamp)
+                let message_ts = DateTime::parse_from_rfc3339(timestamp)
                     .ok()
                     .map(|dt| dt.with_timezone(&Utc));
                 match message_ts {
@@ -710,36 +745,27 @@ fn collect_session_files(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// deleted files). A scoped walk only saw its project directories: it
 /// replaces just the entries under those roots, keeping every other
 /// project's cached matches for the next search.
-fn store_walk_matches(key: u64, scope: &WalkScope, walked: HashMap<PathBuf, FileMatches>) {
+fn store_walk_matches(key: u64, scope: &WalkScope, mut walked: MatchMap) {
     let Ok(mut cache) = SEARCH_CACHE.lock() else {
         return;
     };
-    let roots = match scope {
-        WalkScope::Projects(roots) => roots,
-        WalkScope::All => {
-            cache.put(key, CachedQuerySearch { files: walked });
-            return;
+    if let WalkScope::Projects(roots) = scope {
+        if let Some(entry) = cache.get(&key) {
+            walked.extend(
+                entry
+                    .files
+                    .iter()
+                    .filter(|(path, _)| !roots.iter().any(|root| path.starts_with(root)))
+                    .map(|(path, matches)| (path.clone(), matches.clone())),
+            );
         }
-    };
-    let Some(entry) = cache.get_mut(&key) else {
-        cache.put(key, CachedQuerySearch { files: walked });
-        return;
-    };
-
-    let in_scope = |path: &Path| roots.iter().any(|root| path.starts_with(root));
-    let kept_matches: usize = entry
-        .files
-        .iter()
-        .filter(|(path, _)| !in_scope(path))
-        .map(|(_, file)| file.matches.len())
-        .sum();
-    let walked_matches: usize = walked.values().map(|file| file.matches.len()).sum();
-    if kept_matches + walked_matches > MAX_CACHED_MATCHES_PER_QUERY {
-        // Keep the bound; stale entries are harmless (signature-checked).
+    }
+    if walked.values().map(|file| file.hits.len()).sum::<usize>() > MAX_CACHED_MATCHES_PER_QUERY {
         return;
     }
-    entry.files.retain(|path, _| !in_scope(path));
-    entry.files.extend(walked);
+    let entry = CachedQuerySearch::new(walked);
+    let bytes = entry.bytes;
+    cache.put(key, entry, bytes);
 }
 
 /// Search messages across a Claude storage directory.
@@ -770,11 +796,11 @@ fn search_messages_blocking(
     filters: serde_json::Value,
     limit: Option<usize>,
 ) -> Result<Vec<ClaudeMessage>, String> {
-    #[cfg(debug_assertions)]
-    let start_time = std::time::Instant::now();
-
     let max_results = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
     validate_search_filters(&filters)?;
+    if max_results == 0 {
+        return Ok(Vec::new());
+    }
 
     // Empty is the default root, never a path relative to the working
     // directory (#693).
@@ -798,130 +824,152 @@ fn search_messages_blocking(
         WalkScope::All => collect_session_files(std::slice::from_ref(&projects_path)),
         WalkScope::Projects(roots) => collect_session_files(roots),
     };
-    let signatures: Vec<Option<FileSignature>> = file_paths
-        .iter()
-        .map(|path| FileSignature::of(path))
-        .collect();
-
-    // Per-file resolution: reuse cached matches when the file's (size, mtime)
-    // signature is unchanged; anything else (changed, new, or unstat-able)
-    // is re-scanned. Signatures are captured before taking the lock so no
-    // filesystem I/O happens while other searches wait on it.
     let key = cache_key(&claude_path, &query);
-    let mut per_file: Vec<Option<Arc<Vec<ClaudeMessage>>>> = {
-        let mut cache = SEARCH_CACHE.lock().ok();
-        let cached_files = cache.as_mut().and_then(|cache| cache.get(&key));
-        file_paths
-            .iter()
-            .zip(&signatures)
-            .map(|(path, signature)| {
-                let entry = cached_files?.files.get(path)?;
-                (Some(entry.signature) == *signature).then(|| Arc::clone(&entry.matches))
-            })
-            .collect()
-    };
-
-    let scan_indices: Vec<usize> = per_file
-        .iter()
-        .enumerate()
-        .filter(|(_, cached)| cached.is_none())
-        .map(|(idx, _)| idx)
-        .collect();
-
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "🔍 search_messages: {} files ({} cached, {} scanned)",
-        file_paths.len(),
-        file_paths.len() - scan_indices.len(),
-        scan_indices.len()
-    );
-
     let matcher = build_matcher(&query);
     let prefilter_raw_lines = raw_prefilter_is_sound(&query);
-
-    let scanned: Vec<(usize, Arc<Vec<ClaudeMessage>>)> = scan_indices
-        .into_par_iter()
-        .map(|idx| {
-            #[cfg(test)]
-            note_scan(&file_paths[idx]);
-            let matches = search_in_file(
-                &file_paths[idx],
-                &root,
-                &projects_path,
-                &matcher,
-                prefilter_raw_lines,
-            );
-            (idx, Arc::new(matches))
-        })
-        .collect();
-    for (idx, matches) in scanned {
-        per_file[idx] = Some(matches);
-    }
-
-    // Prompts whose transcript is gone (#764), matched as a file's lines are
-    // and filtered with them. They come after the files in walk order.
+    let search_filters = SearchFilters::parse(&filters);
     let prompt_matches = super::prompt_history::load(&claude_base)
         .search(&projects_path, |text| matcher.is_match(text));
 
-    // Filter while flattening in walk order, borrowing from the shared match
-    // sets: only the final page is cloned out. Ties on timestamp break by
-    // walk order, so the selection is deterministic and a scoped walk (an
-    // in-order subsequence of the full walk) selects the same messages.
-    let search_filters = SearchFilters::parse(&filters);
-    let mut selected: Vec<(usize, &ClaudeMessage)> = per_file
-        .iter()
-        .flatten()
-        .flat_map(|matches| matches.iter())
-        .chain(&prompt_matches)
-        .filter(|message| search_filters.matches(message))
-        .enumerate()
-        .collect();
-    let newest_first = |a: &(usize, &ClaudeMessage), b: &(usize, &ClaudeMessage)| {
-        b.1.timestamp.cmp(&a.1.timestamp).then(a.0.cmp(&b.0))
-    };
-    if selected.len() > max_results {
-        selected.select_nth_unstable_by(max_results, newest_first);
-        selected.truncate(max_results);
-    }
-    selected.sort_unstable_by(newest_first);
-    let results: Vec<ClaudeMessage> = selected
-        .into_iter()
-        .map(|(_, message)| message.clone())
-        .collect();
-
-    // Store the per-file map; files whose signature could not be captured are
-    // computed without caching (re-scanned next call).
-    let total_matches: usize = per_file.iter().flatten().map(|matches| matches.len()).sum();
-    if total_matches <= MAX_CACHED_MATCHES_PER_QUERY {
-        let walked: HashMap<PathBuf, FileMatches> = file_paths
-            .into_iter()
-            .zip(signatures)
-            .zip(per_file)
-            .filter_map(|((path, signature), matches)| {
-                Some((
-                    path,
-                    FileMatches {
-                        signature: signature?,
-                        matches: matches?,
-                    },
-                ))
-            })
+    // A writer can append between selection and reading the winning lines.
+    // Retry once, reusing the unaffected files. Do not loop for a busy log.
+    let mut retried = false;
+    loop {
+        let versions: Vec<_> = file_paths
+            .iter()
+            .map(|path| FileVersion::at(path))
             .collect();
-        store_walk_matches(key, &scope, walked);
-    }
+        let mut per_file: Vec<Option<Arc<FileMatches>>> = {
+            let mut cache = SEARCH_CACHE.lock().ok();
+            let cached = cache.as_mut().and_then(|cache| cache.get(&key));
+            file_paths
+                .iter()
+                .zip(versions)
+                .map(|(path, version)| {
+                    let entry = cached?.files.get(path)?;
+                    (entry.version == Some(version?)).then(|| entry.clone())
+                })
+                .collect()
+        };
+        per_file
+            .par_iter_mut()
+            .zip(&file_paths)
+            .for_each(|(entry, path)| {
+                let check_errors = search_filters.has_errors.is_some();
+                // Looking for "error" traverses the whole body, even if the
+                // query matched its first word. Only pay for that on demand.
+                // If the filter was just enabled, revisit matching rows only.
+                if let Some(file) = entry.as_ref() {
+                    if !check_errors || file.hits.iter().all(|hit| hit.errors.get().is_some()) {
+                        return;
+                    }
+                    if visit_selected(
+                        path,
+                        &root,
+                        &projects_path,
+                        &matcher,
+                        file.version,
+                        file.hits
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, hit)| hit.errors.get().is_none()),
+                        |i, message| {
+                            let _ = file.hits[i].errors.set(has_errors(&message));
+                        },
+                    )
+                    .is_some()
+                    {
+                        return;
+                    }
+                }
+                #[cfg(test)]
+                note_scan(path);
+                *entry = search_in_file(path, &root, &matcher, prefilter_raw_lines, check_errors);
+            });
 
-    #[cfg(debug_assertions)]
-    {
-        let elapsed = start_time.elapsed();
-        eprintln!(
-            "📊 search_messages performance: {} results (limit: {}), {}ms elapsed",
-            results.len(),
-            max_results,
-            elapsed.as_millis()
-        );
-    }
+        // Keep walk order as the tie breaker, prompt history last (#764).
+        // Select only references. No message body is retained by the cache.
+        let mut selected = Vec::new();
+        for (i, file) in per_file.iter().enumerate() {
+            let Some(file) = file else { continue };
+            if file.hits.is_empty() {
+                continue;
+            }
+            let (path, name) = project_for_file(&file_paths[i], &projects_path);
+            if !search_filters.matches_project(path.as_deref(), name.as_deref()) {
+                continue;
+            }
+            for (j, hit) in file.hits.iter().enumerate() {
+                if search_filters.matches_hit(hit) {
+                    selected.push((i, j, hit.timestamp.as_str()));
+                }
+            }
+        }
+        for (j, message) in prompt_matches.iter().enumerate() {
+            if search_filters.matches(message) {
+                selected.push((file_paths.len(), j, message.timestamp.as_str()));
+            }
+        }
+        let newest_first = |a: &(usize, usize, &str), b: &(usize, usize, &str)| {
+            b.2.cmp(a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1))
+        };
+        if selected.len() > max_results {
+            selected.select_nth_unstable_by(max_results, newest_first);
+            selected.truncate(max_results);
+        }
+        selected.sort_unstable_by(newest_first);
+        let mut results: Vec<_> = std::iter::repeat_with(|| None)
+            .take(selected.len())
+            .collect();
+        let mut by_file: HashMap<usize, Vec<_>> = HashMap::new();
+        for (slot, (i, j, _)) in selected.into_iter().enumerate() {
+            if i == file_paths.len() {
+                results[slot] = Some(prompt_matches[j].clone());
+            } else if let Some(file) = &per_file[i] {
+                by_file.entry(i).or_default().push((slot, &file.hits[j]));
+            }
+        }
+        let mut changed = false;
+        for (i, hits) in by_file {
+            let Some(file) = &per_file[i] else { continue };
+            if visit_selected(
+                &file_paths[i],
+                &root,
+                &projects_path,
+                &matcher,
+                file.version,
+                hits,
+                |slot, message| results[slot] = Some(message),
+            )
+            .is_none()
+            {
+                changed = true;
+            }
+        }
 
-    Ok(results)
+        if per_file
+            .iter()
+            .flatten()
+            .map(|file| file.hits.len())
+            .sum::<usize>()
+            <= MAX_CACHED_MATCHES_PER_QUERY
+        {
+            let walked = file_paths
+                .iter()
+                .zip(per_file)
+                .filter_map(|(path, entry)| {
+                    let file = entry?;
+                    file.version?;
+                    Some((path.clone(), file))
+                })
+                .collect();
+            store_walk_matches(key, &scope, walked);
+        }
+        if !changed || retried {
+            return Ok(results.into_iter().flatten().collect());
+        }
+        retried = true;
+    }
 }
 
 /// Number of `search_in_file` scans recorded for `path`. Test-only cache-hit
@@ -1376,6 +1424,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn error_filter_checks_only_the_matching_rows_on_demand_and_before_limiting() {
+        let (temp, a, b) = two_file_fixture("flagProbe");
+        fs::write(
+            &b,
+            create_sample_user_message("uuid-b1", "session-b", "flagProbe ERROR"),
+        )
+        .unwrap();
+        let root = temp.path().to_string_lossy().into_owned();
+        let checked = || {
+            let mut cache = SEARCH_CACHE.lock().unwrap();
+            let files = &cache.get(&cache_key(&root, "flagProbe")).unwrap().files;
+            files
+                .values()
+                .flat_map(|file| &file.hits)
+                .filter(|hit| hit.errors.get().is_some())
+                .count()
+        };
+        let all = run_search(&temp, "flagProbe").await;
+        assert_eq!(uuids(&all), ["uuid-a1", "uuid-b1"]);
+        assert_eq!(checked(), 0);
+        let before = (test_scan_count(&a), test_scan_count(&b));
+        for (filter, expected) in [(true, "uuid-b1"), (false, "uuid-a1")] {
+            let hits = search_messages(
+                root.clone(),
+                "flagProbe".into(),
+                serde_json::json!({"hasErrors": filter}),
+                Some(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(uuids(&hits), [expected]);
+            assert_eq!(checked(), 2);
+            assert_eq!((test_scan_count(&a), test_scan_count(&b)), before);
+        }
+        clear_search_cache_for_test();
+        let hits = search_messages(
+            root.clone(),
+            "flagProbe".into(),
+            serde_json::json!({"hasErrors": true}),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(uuids(&hits), ["uuid-b1"]);
+    }
+
+    #[tokio::test]
+    async fn cached_locations_reuse_large_matches_without_retaining_their_bodies() {
+        let text = format!("pageMarker {}", "z".repeat(512 * 1024));
+        let (temp, a, b) = two_file_fixture(&text);
+        let root = temp.path().to_string_lossy().into_owned();
+        let first = search_messages(
+            root.clone(),
+            "pageMarker".into(),
+            serde_json::json!({}),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0]
+            .content
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with(&text));
+        {
+            let mut cache = SEARCH_CACHE.lock().unwrap();
+            let entry = cache.get(&cache_key(&root, "pageMarker")).unwrap();
+            assert_eq!(entry.files.values().map(|f| f.hits.len()).sum::<usize>(), 2);
+            assert!(entry.bytes < 16 * 1024);
+        }
+        let before = (test_scan_count(&a), test_scan_count(&b));
+        let all = run_search(&temp, "PAGEMARKER").await;
+        assert_eq!(uuids(&all), ["uuid-a1", "uuid-b1"]);
+        assert_eq!(first[0].uuid, all[0].uuid);
+        assert_eq!((test_scan_count(&a), test_scan_count(&b)), before);
+    }
+
+    #[tokio::test]
+    async fn search_rechecks_replaced_files_and_keeps_non_ascii_queries_distinct() {
+        let (temp, a, b) = two_file_fixture("Äbc");
+        assert_eq!(run_search(&temp, "Äbc").await.len(), 2);
+        let old = fs::metadata(&a).unwrap();
+        let replacement = temp.path().join("replacement");
+        let mut writer = File::create(&replacement).unwrap();
+        writeln!(
+            writer,
+            "{}",
+            create_sample_user_message("uuid-a2", "session-a", "äbc in a")
+        )
+        .unwrap();
+        assert_eq!(writer.metadata().unwrap().len(), old.len());
+        writer.set_modified(old.modified().unwrap()).unwrap();
+        drop(writer);
+        fs::rename(replacement, &a).unwrap();
+        assert_eq!(uuids(&run_search(&temp, "Äbc").await), ["uuid-b1"]);
+        assert_eq!(test_scan_count(&b), 1);
+        assert_eq!(uuids(&run_search(&temp, "äbc").await), ["uuid-a2"]);
+    }
+
+    #[tokio::test]
     /// Core invalidation behavior: an unchanged file is served from cache
     /// (no re-scan), an appended file is re-scanned, and the merged result
     /// after the append equals a cold scan.
@@ -1667,15 +1818,23 @@ mod tests {
         std::fs::write(&file_path, lines.join("\n")).unwrap();
         let root = std::fs::canonicalize(temp_dir.path()).unwrap();
         let matcher = build_matcher(query);
-        let prefiltered = search_in_file(
-            &file_path,
-            &root,
-            temp_dir.path(),
-            &matcher,
-            raw_prefilter_is_sound(query),
-        );
-        let unfiltered = search_in_file(&file_path, &root, temp_dir.path(), &matcher, false);
-        (prefiltered, unfiltered)
+        let scan = |prefilter| {
+            let file = search_in_file(&file_path, &root, &matcher, prefilter, false).unwrap();
+            let selected: Vec<_> = file.hits.iter().enumerate().collect();
+            let mut output = vec![None; selected.len()];
+            visit_selected(
+                &file_path,
+                &root,
+                temp_dir.path(),
+                &matcher,
+                file.version,
+                selected,
+                |slot, message| output[slot] = Some(message),
+            )
+            .unwrap();
+            output.into_iter().flatten().collect()
+        };
+        (scan(raw_prefilter_is_sound(query)), scan(false))
     }
 
     /// A user line whose `message.content` is the already-JSON-encoded

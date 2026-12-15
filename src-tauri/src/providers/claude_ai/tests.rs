@@ -309,6 +309,21 @@ fn search_finds_shown_messages_with_their_project() {
     assert_eq!(hits[0].project_name.as_deref(), Some("CLI design"));
     assert_eq!(hits[0].project_path.as_deref(), Some(project.path.as_str()));
 
+    // Searching only a later message must retain its actual parent.
+    let session = session_of(project, BRANCHED_CONVERSATION);
+    let messages = load_messages(&session).unwrap();
+    let index = messages
+        .iter()
+        .position(|m| m.uuid == hits[0].uuid)
+        .unwrap();
+    assert!(index > 0);
+    assert_eq!(
+        hits[0].parent_uuid.as_ref(),
+        Some(&messages[index - 1].uuid)
+    );
+    let filters = serde_json::json!({"sessionIds": ["unrelated"]});
+    assert!(search_with_filters("BYPASS-cache", 1, &SearchFilters::parse(&filters)).is_empty());
+
     // The replaced branch is not part of the conversation any more.
     assert!(search("--no-cache", 10).unwrap().is_empty());
     // Attachment names are searchable.
@@ -422,6 +437,49 @@ fn removing_an_export_from_settings_removes_it_and_keeps_the_file() {
         "a removed export's parsed copy is dropped"
     );
     assert!(path.is_file(), "the export itself is never touched");
+}
+
+#[test]
+#[serial]
+fn replacing_same_size_export_with_preserved_mtime_refreshes_pages_and_search() {
+    use crate::commands::multi_provider::window;
+
+    let home = SandboxHome::new();
+    let dir = home.path().join("extracted");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(CONVERSATIONS_FILE);
+    let original = String::from_utf8(fixture(CONVERSATIONS_FILE)).unwrap();
+    fs::write(&path, &original).unwrap();
+    register(&[(&dir, None)]);
+    let session = session_of(
+        project_named(&scan_projects().unwrap(), "Claude.ai"),
+        CHATS_CONVERSATION,
+    );
+    let load = || window::messages(PROVIDER, &session, 1).unwrap().messages;
+    let first = load();
+    assert!(Arc::ptr_eq(&first, &load()));
+    let updated = original.replace("Postgres", "Snowball");
+    assert_ne!(original, updated);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let next = path.with_extension("tmp");
+    fs::write(&next, updated).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&next)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::rename(next, &path).unwrap();
+    assert!(!search("Snowball", 1).unwrap().is_empty());
+    let second = load();
+    assert!(second[0]
+        .content
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("Snowball"));
+    forget(dir.to_str().unwrap());
+    assert!(!Arc::ptr_eq(&second, &load()));
 }
 
 #[test]

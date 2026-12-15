@@ -457,6 +457,14 @@ pub(super) fn is_locator(tail: &str) -> bool {
     tail.starts_with(CLI_LOCATOR) || tail.starts_with(SESS_LOCATOR)
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let root = sessions_root(&kiro_home()?)?;
+    let candidate = locate(&root, session_path)?;
+    ensure_real_folders(&root, &candidate).ok()?;
+    Version::file(candidate.messages)?.optional(candidate.meta)
+}
+
 /// Load one session's messages by locator.
 pub(super) fn load_messages(kiro_home: &Path, locator: &str) -> Result<Vec<ClaudeMessage>, String> {
     let root = sessions_root(kiro_home).ok_or("Kiro sessions directory not found")?;

@@ -13,7 +13,7 @@
  */
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { loadSessionsFor } from "@/lib/preloadSession";
+import { paletteSessions } from "@/lib/paletteSessions";
 import { useAppStore } from "@/store/useAppStore";
 import type { ClaudeMessage, ClaudeProject, ClaudeSession } from "@/types";
 import type { SessionTarget } from "@/commands/paletteSources";
@@ -88,7 +88,8 @@ export async function openMessageResult(result: ClaudeMessage): Promise<boolean>
       : projects.filter((project) => (project.provider ?? "claude") === provider).sort((a, b) => rank(a) - rank(b));
     const findIn = async (project: ClaudeProject) => {
       try {
-        const session = (await loadSessionsFor(project, excludeSidechain)).find(sameSession(result));
+        const sessions = await paletteSessions(project, excludeSidechain, [result]);
+        const session = sessions.get(result.sessionId);
         return session ? { project, session } : null;
       } catch (error) {
         console.error(`Palette: failed to load sessions for ${project.name}:`, error);

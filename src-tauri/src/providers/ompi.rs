@@ -7,6 +7,7 @@
 //! harness metadata, reset boundaries, and additional custom message types.
 //! This module registers the OMP store over the format-aware shared parser.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::pi::{
     base_path_of, detect_store, load_messages_of, load_sessions_of, load_sessions_of_reporting,
@@ -15,7 +16,7 @@ use crate::providers::pi::{
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
 
-const OMPI_STORE: PiStore = PiStore {
+pub(super) const OMPI_STORE: PiStore = PiStore {
     id: "ompi",
     display_name: "oh-my-pi",
     dot_dir: ".omp",
@@ -70,7 +71,19 @@ pub fn load_stats_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, Str
 
 /// Search across all oh-my-pi sessions.
 pub fn search(query: &str, max_results: usize) -> Result<Vec<ClaudeMessage>, String> {
-    Ok(search_store(&OMPI_STORE, query, max_results))
+    Ok(search_with_filters(
+        query,
+        max_results,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    max_results: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
+    search_store(&OMPI_STORE, query, max_results, filters)
 }
 
 #[cfg(test)]

@@ -42,6 +42,8 @@ export interface SearchMatch {
   messageIndex: number; // Index in messages array
   matchIndex: number; // Which match within the message (0-based)
   matchCount: number; // Total matches in this message
+  /** Exclusive cumulative occurrence count for a grouped search result. */
+  end?: number;
 }
 
 /** Search filter type */
@@ -54,6 +56,8 @@ export interface SearchState {
   currentMatchIndex: number;
   isSearching: boolean;
   filterType: SearchFilterType;
+  /** A live update changed the matches without requesting a scroll. */
+  preserveScroll?: boolean;
   /** @deprecated Use matches field. Kept for backward compatibility. */
   results: ClaudeMessage[];
 }
@@ -338,6 +342,8 @@ export interface AppStoreActions {
     fresh?: ClaudeSession,
   ) => Promise<void>;
   loadMoreMessages: () => Promise<void>;
+  /** Append the next newer page, or jump directly to the latest messages. */
+  loadNewerMessages: (toLatest?: boolean) => Promise<void>;
   ensureMessageLoaded: (uuid: string) => Promise<boolean>;
   fetchFullSessionMessages: () => Promise<ClaudeMessage[]>;
   selectConversationBranch: (parentUuid: string, headUuid: string) => Promise<void>;
@@ -365,7 +371,7 @@ export interface AppStoreActions {
   // Search actions
   searchMessages: (query: string, filters?: SearchFilters) => Promise<void>;
   setSearchFilters: (filters: SearchFilters) => void;
-  setSessionSearchQuery: (query: string) => Promise<void> | void;
+  setSessionSearchQuery: (query: string, source?: "watcher") => Promise<void> | void;
   setSearchFilterType: (filterType: SearchFilterType) => void;
   goToNextMatch: () => void;
   goToPrevMatch: () => void;
@@ -484,9 +490,11 @@ export interface AppStoreActions {
 
   // Watcher actions
   setWatcherEnabled: (enabled: boolean) => void;
+  cancelPendingWatcherRefreshes: () => void;
+  captureDeferredRefresh: (sessionPath: string) => (() => void) | undefined;
   markProjectUpdated: (projectPath: string) => void;
   triggerProjectRefresh: (projectPath: string) => Promise<void>;
-  triggerSessionRefresh: (projectPath: string, sessionPath: string) => Promise<void>;
+  triggerSessionRefresh: (projectPath: string, sessionPath: string, journalAgeMs?: number) => Promise<void>;
   setActiveSessionNearBottom: (nearBottom: boolean) => void;
 
   // Inspector actions

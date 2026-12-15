@@ -76,6 +76,7 @@
 //! capped; a session's address names its files under the store root and never
 //! carries a path.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::kiro_files::{self, StoredSession};
 use crate::providers::q_conversation;
@@ -120,7 +121,7 @@ fn detect_in(db: Option<&Path>, home: Option<&Path>) -> Option<ProviderInfo> {
     })
 }
 
-fn get_db_path() -> Option<PathBuf> {
+pub(super) fn get_db_path() -> Option<PathBuf> {
     // data_local_dir(): macOS ~/Library/Application Support, Linux ~/.local/share,
     // Windows %LOCALAPPDATA% — matches upstream kiro-cli (dirs::data_local_dir).
     // (Previously hardcoded Windows to AppData/Roaming, which was wrong.)
@@ -473,7 +474,7 @@ fn sqlite_sessions(
         };
         // The messages the session shows: a history entry is a user turn and
         // an assistant turn, either of which may show nothing.
-        let msg_count = q_conversation::parse_history_value(PROVIDER, &json, &conv_id).len();
+        let msg_count = q_conversation::history_stats(&json).0;
 
         // Extract summary from first user prompt
         let summary = history.first().and_then(|h| {
@@ -608,6 +609,14 @@ fn sqlite_messages(conn: &Connection, conv_id: &str) -> Result<Vec<ClaudeMessage
 
 /// Search across all Kiro conversations, in every store.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -619,6 +628,7 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
         query,
         limit,
         &db_mtime_iso(),
+        filters,
     )
 }
 
@@ -628,9 +638,10 @@ fn search_all(
     query: &str,
     limit: usize,
     fallback: &str,
+    filters: &SearchFilters<'_>,
 ) -> Result<Vec<ClaudeMessage>, String> {
     let mut results = match conn {
-        Some(conn) => classic_or_files(search_conn(conn, query, limit), || {
+        Some(conn) => classic_or_files(search_conn(conn, query, limit, filters), || {
             home.is_some_and(kiro_files::has_sessions)
         })?,
         None => Vec::new(),
@@ -646,6 +657,12 @@ fn search_all(
         if results.len() >= limit {
             break;
         }
+        let project_key = project_key_for(&keys, stored.cwd.as_deref());
+        let project_name = project_name_for(&project_key);
+        let project_path = project_path_for(&project_key);
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         let messages = match kiro_files::messages_for(home, &stored) {
             Ok(messages) => messages,
             Err(error) => {
@@ -653,18 +670,20 @@ fn search_all(
                 continue;
             }
         };
-        let project_key = project_key_for(&keys, stored.cwd.as_deref());
         for mut message in messages {
             if results.len() >= limit {
                 break;
+            }
+            if !filters.matches_message(&message) {
+                continue;
             }
             let hit = message
                 .content
                 .as_ref()
                 .is_some_and(|c| search_json_value_case_insensitive(c, &query_lower));
             if hit {
-                message.project_name = Some(project_name_for(&project_key));
-                message.project_path = Some(project_path_for(&project_key));
+                message.project_name = Some(project_name.clone());
+                message.project_path = Some(project_path.clone());
                 results.push(message);
             }
         }
@@ -681,7 +700,12 @@ fn sqlite_keys(conn: &Connection, fallback: &str) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+fn search_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let pattern = format!("%{query}%");
     let query_lower = query.to_lowercase();
 
@@ -704,6 +728,11 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
         let (key, conv_id, value) = row;
         let project_name = project_name_for(&key);
         let project_path = project_path_for(&key);
+        if !filters.matches_session(&conv_id)
+            || !filters.matches_project(Some(&project_path), Some(&project_name))
+        {
+            continue;
+        }
         let json: Value = match serde_json::from_str(&value) {
             Ok(v) => v,
             Err(_) => continue,
@@ -722,7 +751,9 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
                     q_conversation::convert_user_message(PROVIDER, user, &conv_id, i)
                 {
                     if let Some(ref c) = msg.content {
-                        if search_json_value_case_insensitive(c, &query_lower) {
+                        if filters.matches_message(&msg)
+                            && search_json_value_case_insensitive(c, &query_lower)
+                        {
                             msg.project_name = Some(project_name.clone());
                             msg.project_path = Some(project_path.clone());
                             results.push(msg);
@@ -738,7 +769,9 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
                     q_conversation::convert_assistant_message(PROVIDER, assistant, &conv_id, i)
                 {
                     if let Some(ref c) = msg.content {
-                        if search_json_value_case_insensitive(c, &query_lower) {
+                        if filters.matches_message(&msg)
+                            && search_json_value_case_insensitive(c, &query_lower)
+                        {
                             msg.project_name = Some(project_name.clone());
                             msg.project_path = Some(project_path.clone());
                             results.push(msg);
@@ -797,7 +830,7 @@ mod tests {
         let b = path_of("/work/client-b/app");
         assert_ne!(a, b);
 
-        let hits = search_conn(&conn, "needle", 10).unwrap();
+        let hits = search_conn(&conn, "needle", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         for hit in &hits {
             let expected = if hit.session_id == "ca" { &a } else { &b };
@@ -1190,7 +1223,15 @@ mod tests {
         let home = kiro_home_fixture();
         let conn = conn_with(&[("/work/app", "conv-1", NEEDLE_VALUE, "1", "2")]);
 
-        let hits = search_all(Some(&conn), Some(home.path()), "NEEDLE", 50, "").unwrap();
+        let hits = search_all(
+            Some(&conn),
+            Some(home.path()),
+            "NEEDLE",
+            50,
+            "",
+            &SearchFilters::unrestricted(),
+        )
+        .unwrap();
         let mut ids: Vec<_> = hits.iter().map(|m| m.session_id.as_str()).collect();
         ids.sort_unstable();
         // SQLite prompt, CLI prompt, `sess_` user message, `sess_` tool call input.
@@ -1204,13 +1245,28 @@ mod tests {
             );
         }
         assert_eq!(
-            search_all(Some(&conn), Some(home.path()), "needle", 2, "")
-                .unwrap()
-                .len(),
+            search_all(
+                Some(&conn),
+                Some(home.path()),
+                "needle",
+                2,
+                "",
+                &SearchFilters::unrestricted()
+            )
+            .unwrap()
+            .len(),
             2
         );
         // Tool results are searched too.
-        let hits = search_all(None, Some(home.path()), "a.txt", 10, "").unwrap();
+        let hits = search_all(
+            None,
+            Some(home.path()),
+            "a.txt",
+            10,
+            "",
+            &SearchFilters::unrestricted(),
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
     }
 
@@ -1342,7 +1398,15 @@ mod tests {
         assert_eq!(projects.len(), 2);
         let sessions = sessions_all(Some(&broken), Some(home.path()), "/work/app", "").unwrap();
         assert_eq!(sessions.len(), 2);
-        let hits = search_all(Some(&broken), Some(home.path()), "needle", 10, "").unwrap();
+        let hits = search_all(
+            Some(&broken),
+            Some(home.path()),
+            "needle",
+            10,
+            "",
+            &SearchFilters::unrestricted(),
+        )
+        .unwrap();
         assert!(!hits.is_empty());
 
         // With no file store to serve the request, the Classic error stands.
@@ -1350,7 +1414,15 @@ mod tests {
         for home in [Some(empty.path()), None] {
             assert!(scan_all(Some(&broken), home, "").is_err());
             assert!(sessions_all(Some(&broken), home, "/work/app", "").is_err());
-            assert!(search_all(Some(&broken), home, "needle", 10, "").is_err());
+            assert!(search_all(
+                Some(&broken),
+                home,
+                "needle",
+                10,
+                "",
+                &SearchFilters::unrestricted()
+            )
+            .is_err());
         }
     }
 
@@ -1384,7 +1456,15 @@ mod tests {
         assert_eq!(listed("/work/app/").len(), 3);
         assert_eq!(listed("/work/app"), ["kiro://c1"]);
 
-        let hits = search_all(Some(&conn), Some(home.path()), "needle", 50, "").unwrap();
+        let hits = search_all(
+            Some(&conn),
+            Some(home.path()),
+            "needle",
+            50,
+            "",
+            &SearchFilters::unrestricted(),
+        )
+        .unwrap();
         for hit in hits
             .iter()
             .filter(|m| m.session_id == "cli-1" || m.session_id == "sess-uuid-1")
@@ -1433,7 +1513,15 @@ mod tests {
         let messages = kiro_files::load_messages(tmp.path(), "cli/single").unwrap();
         assert_eq!(blocks(&messages[1])[0]["tool_use_id"], "x");
         // Searchable like any other tool result.
-        let hits = search_all(None, Some(tmp.path()), "file contents", 5, "").unwrap();
+        let hits = search_all(
+            None,
+            Some(tmp.path()),
+            "file contents",
+            5,
+            "",
+            &SearchFilters::unrestricted(),
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
     }
 

@@ -1,4 +1,5 @@
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{
     build_provider_message, decode_with_filesystem_check, find_line_ranges,
@@ -344,6 +345,14 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search `CodeBuddy` sessions for a query string
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base_path = get_base_path().ok_or("CodeBuddy not found")?;
     let base = Path::new(&base_path);
     let query_lower = query.to_lowercase();
@@ -374,7 +383,9 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
                 if let Some(content) = &msg.content {
                     if search_json_value_case_insensitive(content, &query_lower) {
                         msg.project_path.clone_from(&project_path);
-                        results.push(msg);
+                        if filters.matches(&msg) {
+                            results.push(msg);
+                        }
                     }
                 }
             }
@@ -395,7 +406,7 @@ fn project_path(project_dir: &Path) -> String {
 }
 
 /// Validate that a session path is within the projects root ([`projects_root`])
-fn validate_session_path(path: &Path) -> Result<(), String> {
+pub(super) fn validate_session_path(path: &Path) -> Result<(), String> {
     let allowed = projects_root().ok_or("Could not find home directory")?;
 
     let canonical = if path.exists() {
@@ -773,8 +784,12 @@ fn is_placeholder_title(title: &str) -> bool {
 }
 
 /// Extract session metadata from a JSONL file
-#[allow(unsafe_code)]
 fn extract_session_info(file_path: &Path) -> Option<ClaudeSession> {
+    super::summary_cache::file(PROVIDER_ID, file_path, || read_session_info(file_path))
+}
+
+#[allow(unsafe_code)]
+fn read_session_info(file_path: &Path) -> Option<ClaudeSession> {
     let file = File::open(file_path).ok()?;
     // SAFETY: File is read-only
     let mmap = unsafe { Mmap::map(&file) }.ok()?;

@@ -23,11 +23,13 @@
 //! field-name fallbacks) and renders text content; structured tool calls in
 //! Agent mode are flattened to text. Treat as provisional.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::ProviderInfo;
-use crate::utils::{build_provider_message, search_json_value_case_insensitive};
+use crate::utils::{build_provider_message, contains_lowercase};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -122,7 +124,7 @@ pub fn base_paths() -> Vec<PathBuf> {
 /// The workspace `state.vscdb` a project key `[cn/]<hash>` names, with the
 /// key's project path; `None` for a malformed hash, a missing DB, or a
 /// symlinked workspace or DB (as [`workspace_dbs`] skips them).
-fn workspace_db(key: &str) -> Option<(String, PathBuf)> {
+pub(super) fn workspace_db(key: &str) -> Option<(String, PathBuf)> {
     workspace_db_in(key, &storages())
 }
 
@@ -141,23 +143,43 @@ fn workspace_db_in(key: &str, storages: &[(&str, PathBuf)]) -> Option<(String, P
     (is_real_dir(&workspace) && is_real_file(&db)).then(|| (project_path_for(prefix, hash), db))
 }
 
+// Shared memory only coordinates SQLite readers. Backups, caches and
+// extension data under workspaceStorage are unrelated to transcript edits.
+const WATCH_FILES: [&str; 3] = ["state.vscdb", "state.vscdb-wal", "state.vscdb-journal"];
+
+/// Only the direct workspace databases can produce a Trae notification.
+/// Avoid walking every extension's data when priming either edition.
+pub(crate) fn watch_inputs(root: &Path) -> Option<impl Iterator<Item = PathBuf>> {
+    if !root.ends_with("workspaceStorage") || !storages().iter().any(|(_, path)| path == root) {
+        return None;
+    }
+    Some(workspace_dbs(root).into_iter().flat_map(|(_, db)| {
+        WATCH_FILES
+            .into_iter()
+            .map(move |name| db.with_file_name(name))
+    }))
+}
+
 /// The project a changed file belongs to, for the file watcher: a file of
 /// workspace `<hash>` (`state.vscdb` or its journal) in an edition's storage
 /// refreshes that workspace's project. Returned as `(project, project)`: the
 /// change can be any of its sessions.
 pub fn watch_event(path: &Path) -> Option<(String, String)> {
-    watch_event_in(path, &storages())
+    watch_event_in(path, storages)
 }
 
-fn watch_event_in(path: &Path, storages: &[(&str, PathBuf)]) -> Option<(String, String)> {
+fn watch_event_in(
+    path: &Path,
+    roots: impl FnOnce() -> Vec<(&'static str, PathBuf)>,
+) -> Option<(String, String)> {
     let file = path.file_name()?.to_str()?;
-    if !file.starts_with("state.vscdb") {
+    if !WATCH_FILES.contains(&file) {
         return None;
     }
     let workspace = path.parent()?;
     let hash = workspace.file_name()?.to_str()?;
-    let (prefix, _) = storages
-        .iter()
+    let (prefix, _) = roots()
+        .into_iter()
         .find(|(_, storage)| workspace.parent() == Some(storage.as_path()))?;
     if !valid_hash(hash) {
         return None;
@@ -201,33 +223,54 @@ fn open_db(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Editors and importers may bind the same JSON as TEXT or BLOB. Copy
+/// the bytes so the SQLite statement is finished before parsing a large log.
+fn icube_bytes(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Vec<u8>>> {
+    Ok(row.get_ref(0)?.as_bytes().ok().map(<[u8]>::to_vec))
+}
+
 /// The icube value to read a workspace's sessions from: the first, in key
 /// precedence, whose sessions carry messages; else the first that lists
 /// sessions at all (a Trae CN session list).
-fn read_icube_value(conn: &Connection) -> Option<Value> {
-    let mut values = Vec::new();
-    for key in EXACT_KEYS {
-        if let Ok(raw) = conn.query_row("SELECT value FROM ItemTable WHERE key = ?1", [key], |r| {
-            r.get::<_, String>(0)
-        }) {
-            values.extend(serde_json::from_str::<Value>(&raw).ok());
-        }
-    }
-    for prefix in KEY_PREFIXES {
-        let like = format!("{prefix}%");
-        if let Ok(raw) = conn.query_row(
+fn read_icube_value(conn: &Connection) -> Result<Option<Value>, String> {
+    // Keep the first list-only fallback. A store with actual messages
+    // wins immediately, without retaining or decoding lower-priority rows.
+    let exact = EXACT_KEYS.iter().map(|key| {
+        conn.query_row(
+            "SELECT value FROM ItemTable WHERE key = ?1",
+            [key],
+            icube_bytes,
+        )
+    });
+    let prefixes = KEY_PREFIXES.iter().map(|prefix| {
+        conn.query_row(
             "SELECT value FROM ItemTable WHERE key LIKE ?1 ORDER BY key DESC LIMIT 1",
-            [&like],
-            |r| r.get::<_, String>(0),
-        ) {
-            values.extend(serde_json::from_str::<Value>(&raw).ok());
+            [format!("{prefix}%")],
+            icube_bytes,
+        )
+    });
+    let mut fallback = None;
+    for row in exact.chain(prefixes) {
+        let raw = match row {
+            Ok(Some(value)) => value,
+            // A missing key or malformed value can fall through to another
+            // key. A locked or unreadable database cannot. In particular,
+            // never cache a failed lookup as an empty workspace.
+            Err(e) if super::scan_report::is_unreadable_db(&e) => return Err(e.to_string()),
+            Ok(None) | Err(_) => continue,
+        };
+        let Ok(value) = serde_json::from_slice(&raw) else {
+            continue;
+        };
+        let sessions = extract_sessions(&value);
+        if sessions.iter().any(|s| !s.messages.is_empty()) {
+            return Ok(Some(value));
+        }
+        if !sessions.is_empty() && fallback.is_none() {
+            fallback = Some(value);
         }
     }
-    let position = values
-        .iter()
-        .position(|v| extract_sessions(v).iter().any(|s| !s.messages.is_empty()))
-        .or_else(|| values.iter().position(|v| !extract_sessions(v).is_empty()))?;
-    Some(values.swap_remove(position))
+    Ok(fallback)
 }
 
 /// The workspace folder path from `workspace.json` (folder URI), for display.
@@ -279,15 +322,13 @@ fn scan_projects_in(prefix: &str, storage: &Path) -> Vec<ClaudeProject> {
 /// One workspace `(hash, state.vscdb)` → one project, or `None` when the DB is
 /// unreadable or lists no chat sessions.
 fn scan_workspace(project_path: &str, hash: &str, db_path: &Path) -> Option<ClaudeProject> {
-    let conn = open_db(db_path).ok()?;
-    let value = read_icube_value(&conn)?;
-    let sessions = extract_sessions(&value);
+    let sessions = workspace_sessions(project_path, db_path).ok()?;
     if sessions.is_empty() {
         return None;
     }
     let folder = workspace_folder(db_path).unwrap_or_else(|| hash.to_string());
     let name = project_name_for(&folder);
-    let message_count: usize = sessions.iter().map(|s| s.to_messages().len()).sum();
+    let message_count: usize = sessions.iter().map(|s| s.message_count).sum();
     Some(ClaudeProject {
         name,
         path: project_path.to_string(),
@@ -310,11 +351,30 @@ pub fn load_sessions(
     let Some((project_path, db_path)) = workspace_db(project_path) else {
         return Ok(vec![]);
     };
-    let conn = open_db(&db_path)?;
-    let Some(value) = read_icube_value(&conn) else {
+    workspace_sessions(&project_path, &db_path)
+}
+
+fn workspace_sessions(project_path: &str, db_path: &Path) -> Result<Vec<ClaudeSession>, String> {
+    super::summary_cache::try_read(
+        PROVIDER,
+        Path::new(project_path),
+        || {
+            super::message_source::Version::database(db_path.to_owned())?
+                .optional(db_path.with_file_name("workspace.json"))
+        },
+        || read_workspace_sessions(project_path, db_path),
+    )
+}
+
+fn read_workspace_sessions(
+    project_path: &str,
+    db_path: &Path,
+) -> Result<Vec<ClaudeSession>, String> {
+    let conn = open_db(db_path)?;
+    let Some(value) = read_icube_value(&conn)? else {
         return Ok(vec![]);
     };
-    let folder = workspace_folder(&db_path).unwrap_or_default();
+    let folder = workspace_folder(db_path).unwrap_or_default();
     let project_name = Path::new(&folder)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -335,7 +395,7 @@ pub fn load_sessions(
                 actual_session_id: s.id.clone(),
                 file_path: format!("{project_path}{SESSION_SEP}{}", s.id),
                 project_name: project_name.clone(),
-                message_count: s.to_messages().len(),
+                message_count: s.message_count(),
                 first_message_time: created.clone(),
                 last_message_time: created.clone(),
                 last_modified: created,
@@ -359,7 +419,7 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
         return Ok(vec![]);
     };
     let conn = open_db(&db_path)?;
-    let Some(value) = read_icube_value(&conn) else {
+    let Some(value) = read_icube_value(&conn)? else {
         return Ok(vec![]);
     };
     let Some(session) = extract_sessions(&value)
@@ -373,11 +433,23 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search across all Trae sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let mut results = Vec::new();
     for (prefix, storage) in storages() {
-        search_in(prefix, &storage, query, limit, &mut results);
+        search_in(prefix, &storage, query, limit, &mut results, filters);
     }
-    Ok(results)
+    results
 }
 
 fn search_in(
@@ -386,39 +458,45 @@ fn search_in(
     query: &str,
     limit: usize,
     results: &mut Vec<ClaudeMessage>,
+    filters: &SearchFilters<'_>,
 ) {
     if results.len() >= limit {
         return;
     }
     let query_lower = query.to_lowercase();
+    // Global search also matches the "type" value of our single text block.
+    let matches_type = "text".contains(&query_lower);
     for (hash, db_path) in workspace_dbs(storage) {
         let folder = workspace_folder(&db_path).unwrap_or_else(|| hash.clone());
         let project_name = project_name_for(&folder);
         let project_path = project_path_for(prefix, &hash);
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         let Ok(conn) = open_db(&db_path) else {
             continue;
         };
-        let Some(value) = read_icube_value(&conn) else {
+        let Ok(Some(value)) = read_icube_value(&conn) else {
             continue;
         };
         // A session without messages shows only the notice; nothing to find.
         for session in extract_sessions(&value)
             .into_iter()
-            .filter(|s| !s.messages.is_empty())
+            .filter(|s| !s.messages.is_empty() && filters.matches_session(&s.id))
         {
-            for mut msg in session.to_messages() {
+            for (idx, role, text) in session.visible_messages() {
+                if !matches_type && !contains_lowercase(&text, &query_lower) {
+                    continue;
+                }
+                let mut msg = session.text_message(idx, role, &text);
+                if !filters.matches_message_fields(&msg) {
+                    continue;
+                }
+                msg.project_name = Some(project_name.clone());
+                msg.project_path = Some(project_path.clone());
+                results.push(msg);
                 if results.len() >= limit {
                     return;
-                }
-                let matched = msg
-                    .content
-                    .as_ref()
-                    .map(|c| search_json_value_case_insensitive(c, &query_lower))
-                    .unwrap_or(false);
-                if matched {
-                    msg.project_name = Some(project_name.clone());
-                    msg.project_path = Some(project_path.clone());
-                    results.push(msg);
                 }
             }
         }
@@ -444,14 +522,30 @@ fn created_at(id: &str) -> Option<String> {
 // Pure extraction (unit-testable)
 // ============================================================================
 
-struct TraeSession {
+struct TraeSession<'a> {
     id: String,
     title: Option<String>,
-    messages: Vec<Value>,
+    messages: &'a [Value],
 }
 
-impl TraeSession {
-    fn first_user_text(&self) -> Option<String> {
+impl TraeSession<'_> {
+    fn visible_messages(&self) -> impl Iterator<Item = (usize, &'static str, Cow<'_, str>)> + '_ {
+        self.messages.iter().enumerate().filter_map(|(idx, msg)| {
+            let role = role_of(msg)?;
+            let text = message_text(msg)?;
+            (!text.is_empty()).then_some((idx, role, text))
+        })
+    }
+
+    fn message_count(&self) -> usize {
+        if self.messages.is_empty() {
+            1 // The encrypted-session notice.
+        } else {
+            self.visible_messages().count()
+        }
+    }
+
+    fn first_user_text(&self) -> Option<Cow<'_, str>> {
         self.messages.iter().find_map(|m| {
             if role_of(m) == Some("user") {
                 message_text(m)
@@ -476,49 +570,42 @@ impl TraeSession {
                 None,
             )];
         }
-        let mut out = Vec::new();
-        for (idx, m) in self.messages.iter().enumerate() {
-            let Some(role) = role_of(m) else {
-                continue;
-            };
-            let Some(text) = message_text(m) else {
-                continue;
-            };
-            if text.is_empty() {
-                continue;
-            }
-            out.push(build_provider_message(
-                PROVIDER,
-                format!("{}-{idx}", self.id),
-                &self.id,
-                String::new(),
-                role,
-                Some(role),
-                Some(json!([{ "type": "text", "text": text }])),
-                None,
-            ));
-        }
-        out
+        self.visible_messages()
+            .map(|(idx, role, text)| self.text_message(idx, role, &text))
+            .collect()
+    }
+
+    fn text_message(&self, idx: usize, role: &str, text: &str) -> ClaudeMessage {
+        build_provider_message(
+            PROVIDER,
+            format!("{}-{idx}", self.id),
+            &self.id,
+            String::new(),
+            role,
+            Some(role),
+            Some(json!([{ "type": "text", "text": text }])),
+            None,
+        )
     }
 }
 
 /// Pull the session list out of an icube value (defensive across the known
 /// container shapes: `{list:[]}` / `{sessions:{}}` / `{conversations}` /
 /// `{entries}` / bare array).
-fn extract_sessions(value: &Value) -> Vec<TraeSession> {
+fn extract_sessions(value: &Value) -> Vec<TraeSession<'_>> {
     let containers = ["list", "sessions", "conversations", "entries"];
-    let raw: Vec<Value> = if let Some(arr) = value.as_array() {
-        arr.clone()
+    let raw: Vec<&Value> = if let Some(arr) = value.as_array() {
+        arr.iter().collect()
     } else if let Some(obj) = value.as_object() {
         let mut found = None;
         for key in containers {
             match obj.get(key) {
                 Some(Value::Array(a)) => {
-                    found = Some(a.clone());
+                    found = Some(a.iter().collect());
                     break;
                 }
                 Some(Value::Object(m)) => {
-                    found = Some(m.values().cloned().collect());
+                    found = Some(m.values().collect());
                     break;
                 }
                 _ => {}
@@ -529,7 +616,7 @@ fn extract_sessions(value: &Value) -> Vec<TraeSession> {
         Vec::new()
     };
 
-    raw.iter()
+    raw.into_iter()
         .filter_map(|s| {
             let id = s
                 .get("id")
@@ -544,7 +631,7 @@ fn extract_sessions(value: &Value) -> Vec<TraeSession> {
                 .map(str::to_string);
             let messages = ["messages", "conversation", "history", "list", "bubbles"]
                 .iter()
-                .find_map(|k| s.get(*k).and_then(Value::as_array).cloned())
+                .find_map(|k| s.get(*k).and_then(Value::as_array).map(Vec::as_slice))
                 .unwrap_or_default();
             Some(TraeSession {
                 id,
@@ -566,19 +653,13 @@ fn role_of(msg: &Value) -> Option<&'static str> {
 
 /// Best-effort displayable text for a Trae message: plain-chat fields, plus
 /// Agent/SOLO `agentTaskContent.guideline.planItems[]` flattened to text.
-fn message_text(msg: &Value) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-
-    for field in ["content", "text", "message", "body", "prompt", "response"] {
-        if let Some(v) = msg.get(field) {
-            if let Some(s) = clean_content(v) {
-                if !s.is_empty() {
-                    parts.push(s);
-                    break;
-                }
-            }
-        }
-    }
+fn message_text(msg: &Value) -> Option<Cow<'_, str>> {
+    // Counting, previews and misses can borrow plain-chat text from the
+    // workspace. Only concatenate when a plan contributes multiple fields.
+    let mut text = ["content", "text", "message", "body", "prompt", "response"]
+        .into_iter()
+        .filter_map(|field| msg.get(field).and_then(clean_content))
+        .find(|s| !s.is_empty());
 
     // Agent/SOLO mode: flatten plan items (thought / toolName / result).
     if let Some(items) = msg
@@ -589,26 +670,30 @@ fn message_text(msg: &Value) -> Option<String> {
     {
         for item in items {
             for f in ["thought", "toolName", "result", "content", "text"] {
-                if let Some(s) = item.get(f).and_then(clean_content) {
-                    if !s.is_empty() {
-                        parts.push(s);
-                    }
+                let Some(part) = item
+                    .get(f)
+                    .and_then(clean_content)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if let Some(body) = &mut text {
+                    let body = body.to_mut();
+                    body.push('\n');
+                    body.push_str(&part);
+                } else {
+                    text = Some(part);
                 }
             }
         }
     }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+    text
 }
 
 /// Reduce a content value to a string (mirrors the exporter's cleanContent).
-fn clean_content(v: &Value) -> Option<String> {
+fn clean_content(v: &Value) -> Option<Cow<'_, str>> {
     match v {
-        Value::String(s) => Some(s.clone()),
+        Value::String(s) => Some(Cow::Borrowed(s)),
         Value::Object(_) => {
             for path in [
                 v.get("data").and_then(|d| d.get("summary")),
@@ -620,17 +705,17 @@ fn clean_content(v: &Value) -> Option<String> {
             .flatten()
             {
                 if let Some(s) = path.as_str() {
-                    return Some(s.to_string());
+                    return Some(Cow::Borrowed(s));
                 }
             }
-            Some(v.to_string())
+            Some(Cow::Owned(v.to_string()))
         }
         Value::Null => None,
-        other => Some(other.to_string()),
+        other => Some(Cow::Owned(other.to_string())),
     }
 }
 
-fn parse_session_path(session_path: &str) -> Result<(String, String), String> {
+pub(super) fn parse_session_path(session_path: &str) -> Result<(String, String), String> {
     let rest = session_path.strip_prefix(SCHEME).unwrap_or(session_path);
     rest.split_once(SESSION_SEP)
         .map(|(h, id)| (h.to_string(), id.to_string()))
@@ -652,6 +737,32 @@ fn summarize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_store_only_waits_once() {
+        crate::providers::scan_report::assert_single_busy_wait(|conn| {
+            assert!(read_icube_value(conn).is_err());
+        });
+    }
+
+    #[test]
+    fn listed_count_matches_notices_empty_content_and_agent_plans() {
+        for messages in [
+            vec![],
+            vec![json!({"role":"assistant", "content":""}), Value::Null],
+            vec![
+                json!({"role":"user", "content":"hello"}),
+                json!({"role":"ai", "agentTaskContent":{"guideline":{"planItems":[{"result":"ok"}]}}}),
+            ],
+        ] {
+            let session = TraeSession {
+                id: "one".to_owned(),
+                title: None,
+                messages: &messages,
+            };
+            assert_eq!(session.message_count(), session.to_messages().len());
+        }
+    }
 
     #[test]
     fn extract_sessions_from_list_container() {
@@ -828,7 +939,14 @@ mod tests {
         assert_ne!(a, b);
 
         let mut hits = Vec::new();
-        search_in("", tmp.path(), "needle", 10, &mut hits);
+        search_in(
+            "",
+            tmp.path(),
+            "needle",
+            10,
+            &mut hits,
+            &SearchFilters::unrestricted(),
+        );
         assert_eq!(hits.len(), 2);
         for hit in &hits {
             // Each fixture session id is its workspace hash.
@@ -868,7 +986,8 @@ mod tests {
         assert_eq!(projects[0].message_count, 1, "the notice");
 
         let conn = open_db(&ws.join("state.vscdb")).unwrap();
-        let sessions = extract_sessions(&read_icube_value(&conn).unwrap());
+        let value = read_icube_value(&conn).unwrap().unwrap();
+        let sessions = extract_sessions(&value);
         let messages = sessions[0].to_messages();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message_type, "system");
@@ -877,7 +996,14 @@ mod tests {
         assert_eq!(messages[0].timestamp, "2025-10-07T10:51:13Z");
 
         let mut hits = Vec::new();
-        search_in("cn/", tmp.path(), "encrypted", 10, &mut hits);
+        search_in(
+            "cn/",
+            tmp.path(),
+            "encrypted",
+            10,
+            &mut hits,
+            &SearchFilters::unrestricted(),
+        );
         assert!(hits.is_empty(), "the notice is not conversation text");
     }
 
@@ -893,6 +1019,70 @@ mod tests {
 
     /// A value whose sessions carry messages wins over an earlier key that
     /// only lists sessions.
+    #[test]
+    fn json_bytes_work_for_exact_and_prefixed_keys_after_invalid_blobs() {
+        for key in ["ChatStore", "memento/icube-ai-chat-storage-install"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute("CREATE TABLE ItemTable (key TEXT, value TEXT)", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO ItemTable VALUES (?1, X'FF00')",
+                [EXACT_KEYS[0]],
+            )
+            .unwrap();
+            let value =
+                json!({"list": [{"id":"one", "messages":[{"role":"user","content":"검색"}]}]});
+            conn.execute(
+                "INSERT INTO ItemTable VALUES (?1, ?2)",
+                rusqlite::params![key, serde_json::to_vec(&value).unwrap()],
+            )
+            .unwrap();
+            assert_eq!(read_icube_value(&conn).unwrap(), Some(value));
+        }
+    }
+
+    #[test]
+    fn limited_search_matches_displayed_blocks_and_original_indices() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("project");
+        std::fs::create_dir(&ws).unwrap();
+        let path = ws.join("state.vscdb");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("CREATE TABLE ItemTable (key TEXT, value TEXT)", [])
+            .unwrap();
+        let value = json!({"list": [
+            {"id":"one", "messages":[
+                {"role":"user", "content":""},
+                {"role":"user", "content":{"data":{"summary":"검색"}}},
+                {"role":"ai", "content":"TOP", "agentTaskContent":{"guideline":{
+                    "planItems":[{"thought":"SEARCH", "result":"found"}]
+                }}},
+                {"role":"user", "content":"Search"}
+            ]},
+            {"id":"list-only"}
+        ]});
+        conn.execute(
+            "INSERT INTO ItemTable VALUES ('ChatStore', ?1)",
+            [value.to_string()],
+        )
+        .unwrap();
+        let displayed = extract_sessions(&value)[0].to_messages();
+        for (query, index) in [("검색", 0), ("TEXT", 0), ("top\nsearch", 1), ("search", 1)] {
+            let mut hits = Vec::new();
+            search_in(
+                "",
+                tmp.path(),
+                query,
+                1,
+                &mut hits,
+                &SearchFilters::unrestricted(),
+            );
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].uuid, displayed[index].uuid);
+            assert_eq!(hits[0].content, displayed[index].content);
+        }
+    }
+
     #[test]
     fn read_icube_value_prefers_sessions_with_messages() {
         let conn = Connection::open_in_memory().unwrap();
@@ -914,7 +1104,8 @@ mod tests {
             )
             .unwrap();
         }
-        let sessions = extract_sessions(&read_icube_value(&conn).unwrap());
+        let value = read_icube_value(&conn).unwrap().unwrap();
+        let sessions = extract_sessions(&value);
         assert_eq!(sessions[0].messages.len(), 1);
     }
 
@@ -935,19 +1126,29 @@ mod tests {
         let project = |p: &str| Some((p.to_string(), p.to_string()));
 
         assert_eq!(
-            watch_event_in(&cn.join("abc/state.vscdb"), &storages),
+            watch_event_in(&cn.join("abc/state.vscdb"), || storages.to_vec()),
             project("trae://cn/abc")
         );
         assert_eq!(
-            watch_event_in(&trae.join("abc/state.vscdb-journal"), &storages),
+            watch_event_in(&trae.join("abc/state.vscdb-journal"), || storages.to_vec()),
             project("trae://abc")
         );
         assert_eq!(
-            watch_event_in(&cn.join("abc/workspace.json"), &storages),
+            watch_event_in(&cn.join("abc/state.vscdb-wal"), || storages.to_vec()),
+            project("trae://cn/abc")
+        );
+        for unrelated in ["state.vscdb-shm", "state.vscdb.bak", "state.vscdb-other"] {
+            assert_eq!(
+                watch_event_in(&trae.join("abc").join(unrelated), || storages.to_vec()),
+                None
+            );
+        }
+        assert_eq!(
+            watch_event_in(&cn.join("abc/workspace.json"), || storages.to_vec()),
             None
         );
         assert_eq!(
-            watch_event_in(&cn.join("abc/deeper/state.vscdb"), &storages),
+            watch_event_in(&cn.join("abc/deeper/state.vscdb"), || storages.to_vec()),
             None
         );
     }

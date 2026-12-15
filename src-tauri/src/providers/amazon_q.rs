@@ -8,6 +8,7 @@
 //! [`super::kiro`] provider. Both share the same `value` shape, so message
 //! conversion is delegated to [`super::q_conversation`].
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::{q_conversation, ProviderInfo};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -17,7 +18,7 @@ const PROVIDER: &str = "amazonq";
 const SCHEME: &str = "amazonq://";
 const SUMMARY_MAX_CHARS: usize = 100;
 
-fn get_db_path() -> Option<PathBuf> {
+pub(super) fn get_db_path() -> Option<PathBuf> {
     Some(
         dirs::data_local_dir()?
             .join("amazon-q")
@@ -111,7 +112,8 @@ fn scan_projects_in(conn: &Connection, fallback: &str) -> Result<Vec<ClaudeProje
         .map_err(|e| e.to_string())?
         .flatten()
         .filter_map(|(key, value)| {
-            let msg_count = q_conversation::message_count(&value);
+            let value = serde_json::from_str(&value).ok()?;
+            let (msg_count, _, _) = q_conversation::history_stats(&value);
             if msg_count == 0 {
                 return None;
             }
@@ -140,6 +142,15 @@ pub fn load_sessions(
     _exclude_sidechain: bool,
 ) -> Result<Vec<ClaudeSession>, String> {
     let key = project_path.strip_prefix(SCHEME).unwrap_or(project_path);
+    super::summary_cache::try_read(
+        PROVIDER,
+        Path::new(project_path),
+        || super::message_source::Version::database(get_db_path()?),
+        || read_session(key),
+    )
+}
+
+fn read_session(key: &str) -> Result<Vec<ClaudeSession>, String> {
     let conn = open_db()?;
 
     // .optional(): "no row" -> Ok(None) (stale project path -> empty), but a real
@@ -155,11 +166,13 @@ pub fn load_sessions(
     let Some(value) = value else {
         return Ok(vec![]);
     };
-    let messages = q_conversation::parse_history(PROVIDER, &value, key);
-    if messages.is_empty() {
+    let Ok(value) = serde_json::from_str(&value) else {
+        return Ok(vec![]);
+    };
+    let (message_count, has_tool_use, has_errors) = q_conversation::history_stats(&value);
+    if message_count == 0 {
         return Ok(vec![]);
     }
-    let (has_tool_use, has_errors) = q_conversation::session_flags(&messages);
 
     let project_name = Path::new(key)
         .file_name()
@@ -177,7 +190,7 @@ pub fn load_sessions(
         actual_session_id: key.to_string(),
         file_path: format!("{SCHEME}{key}"),
         project_name,
-        message_count: messages.len(),
+        message_count,
         first_message_time: first,
         last_message_time: last.clone(),
         last_modified: last,
@@ -207,14 +220,27 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search across all Amazon Q conversations.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let conn = open_db()?;
-    search_in(&conn, query, limit)
+    search_in(&conn, query, limit, filters)
 }
 
-fn search_in(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+fn search_in(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let pattern = format!("%{query}%");
     let query_lower = query.to_lowercase();
 
@@ -233,7 +259,13 @@ fn search_in(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeM
     for (key, value) in rows.flatten() {
         let project_name = project_name_for(&key);
         let project_path = project_path_for(&key);
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         for mut msg in q_conversation::parse_history(PROVIDER, &value, &key) {
+            if !filters.matches_message(&msg) {
+                continue;
+            }
             let matched = msg
                 .content
                 .as_ref()
@@ -328,12 +360,13 @@ mod tests {
         let rows = scan_rows(&conn);
         let non_empty: Vec<_> = rows
             .iter()
-            .filter(|(_, v)| q_conversation::message_count(v) > 0)
+            .filter_map(|(key, text)| Some((key, serde_json::from_str(text).ok()?)))
+            .filter(|(_, v)| q_conversation::history_stats(v).0 > 0)
             .collect();
         assert_eq!(non_empty.len(), 1, "empty conversation is skipped");
-        let (key, value) = non_empty[0];
+        let (key, ref value) = non_empty[0];
         assert_eq!(key, "/Users/jack/proj");
-        assert_eq!(q_conversation::message_count(value), 4);
+        assert_eq!(q_conversation::history_stats(value).0, 4);
         let (first, last) = q_conversation::history_time_bounds(value);
         assert_eq!(first.as_deref(), Some("2026-06-20T10:00:00Z"));
         assert_eq!(last.as_deref(), Some("2026-06-20T10:01:00Z"));
@@ -381,7 +414,7 @@ mod tests {
         assert!(projects.iter().all(|p| p.name == "app"));
         assert_ne!(projects[0].path, projects[1].path);
 
-        let hits = search_in(&conn, "needle", 10).unwrap();
+        let hits = search_in(&conn, "needle", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         for hit in &hits {
             let project = projects

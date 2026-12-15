@@ -1,5 +1,9 @@
 use super::scan_report::ScanReport;
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
+use crate::commands::stats::session_files::{
+    read_history_bytes, read_history_text, FileVersion, RecordFolder,
+};
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::utils::is_safe_storage_id;
 use base64::Engine;
@@ -249,12 +253,11 @@ pub(crate) fn scan_projects_from_store_reporting(
     let mut projects = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    // Pre-build DB session ID set per project (single connection, reused for all projects)
-    let db_sessions_by_project: std::collections::HashMap<String, HashSet<String>> =
-        build_db_session_map(base_path, db_file).unwrap_or_default();
-
-    // 1. Read from SQLite (preferred, newer source)
+    // Only mixed stores need a set of DB session IDs. Most installations
+    // have no JSON session folders, and a failed DB probe should not be
+    // retried just to build a map that cannot be used.
     if let Some(db_projects) = scan_projects_from_db(base_path, db_file, report) {
+        let mut db_sessions_by_project = None;
         for mut p in db_projects {
             let project_ref = match OpenCodeProjectRef::parse(&p.path) {
                 Ok(project_ref) => project_ref,
@@ -269,7 +272,11 @@ pub(crate) fn scan_projects_from_store_reporting(
             if !project_ref.is_virtual_global_directory()
                 && is_non_symlink_dir_reporting(&sessions_dir, report)
             {
-                let db_ids = db_sessions_by_project.get(&storage_id);
+                let db_ids = db_sessions_by_project
+                    .get_or_insert_with(|| {
+                        build_db_session_map(base_path, db_file).unwrap_or_default()
+                    })
+                    .get(&storage_id);
                 let json_only = count_json_sessions_excluding(
                     &sessions_dir,
                     db_ids.map(|s| s as &HashSet<String>),
@@ -295,7 +302,7 @@ pub(crate) fn scan_projects_from_store_reporting(
                 continue;
             }
 
-            let Some(content) = report.read_to_string(&path) else {
+            let Some(content) = report.read(&path, read_history_text(&path)) else {
                 continue;
             };
 
@@ -457,7 +464,7 @@ pub(crate) fn load_sessions_at_reporting(
                 continue;
             }
 
-            let Some(content) = report.read_to_string(&path) else {
+            let Some(content) = report.read(&path, read_history_text(&path)) else {
                 continue;
             };
 
@@ -692,6 +699,11 @@ impl SessionTree {
         self.parents.contains_key(session_id)
     }
 
+    /// A parent may include usage from separately stored descendants.
+    pub(crate) fn has_children(&self, session_id: &str) -> bool {
+        self.children.contains_key(session_id)
+    }
+
     fn parent(&self, session_id: &str) -> Option<&str> {
         self.parents.get(session_id).map(String::as_str)
     }
@@ -865,8 +877,6 @@ pub fn load_messages_at(
         return Ok(vec![]);
     }
 
-    let mut messages = Vec::new();
-
     // Collect and sort message files
     let mut msg_files: Vec<PathBuf> = fs::read_dir(&messages_dir)
         .map_err(|e| e.to_string())?
@@ -881,105 +891,223 @@ pub fn load_messages_at(
         .collect();
     msg_files.sort();
 
-    for msg_path in &msg_files {
-        let content = match fs::read_to_string(msg_path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
+    // The files and their part directories are independent. Collect in
+    // filename order, including the first error, even on a parallel read.
+    use rayon::prelude::*;
+    let folder = RecordFolder::open(&messages_dir).map_err(|e| e.to_string())?;
+    let rows: Vec<_> = msg_files
+        .par_iter()
+        .with_min_len(16)
+        .map(|file| {
+            let Ok(content) = folder.read(file) else {
+                return Ok(None);
+            };
+            read_legacy_message("opencode", session_id, &content, |id| {
+                let dir = storage_path.join("part").join(id);
+                if dir.exists() {
+                    read_message_parts(&dir)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        })
+        .collect();
+    rows.into_iter().filter_map(Result::transpose).collect()
+}
 
-        let val: Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let msg_id = val
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-
-        // Timestamp is epoch ms under val["time"]["created"]
-        let created_at = val
-            .get("time")
-            .and_then(|t| t.get("created"))
-            .and_then(Value::as_u64)
-            .map(epoch_ms_to_rfc3339)
-            .unwrap_or_default();
-
-        // Real field is "modelID", not "model"
-        let model = val
-            .get("modelID")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        // parentID maps to parent_uuid
-        let parent_uuid = val
-            .get("parentID")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        // Extract usage from val["tokens"]. Parts can contain additional
-        // cache/reasoning fields, so the message-level value is merged below
-        // instead of unconditionally winning.
-        let usage = val.get("tokens").map(parse_opencode_token_usage);
-
-        // Extract cost from val["cost"]
-        let cost_usd = val.get("cost").and_then(Value::as_f64);
-
-        if msg_id.is_empty() {
-            continue;
+/// Collect the message files in read order, then all part files. A
+/// directory timestamp alone cannot detect edits to a prior part. Reuse
+/// also requires confirming the decoded ids against these filenames.
+pub(super) fn legacy_message_source(
+    storage: &Path,
+    session_id: &str,
+) -> Option<super::message_source::Version> {
+    use rayon::prelude::*;
+    fn json_files(dir: &Path) -> Option<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for file in fs::read_dir(dir).ok()? {
+            let item = file.ok()?;
+            let path = item.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                if !item.file_type().ok()?.is_file() {
+                    return None;
+                }
+                path.file_stem()?.to_str()?;
+                files.push(path);
+            }
         }
-        if !is_safe_storage_id(&msg_id) {
-            continue;
-        }
-
-        // Read parts for this message
-        let parts_dir = storage_path.join("part").join(&msg_id);
-        let part_values = if parts_dir.exists() {
-            read_message_parts(&parts_dir)?
-        } else {
-            Vec::new()
-        };
-
-        let (content_value, parts_usage, parts_cost) =
-            process_parts(&part_values, &msg_id, session_id);
-
-        // Message-level input/output are aggregate values. Fill only missing
-        // fields from parts so cache/reasoning usage is retained without
-        // double-counting input/output.
-        let final_usage = merge_token_usage(usage, parts_usage);
-        let final_cost = cost_usd.or(parts_cost);
-
-        let message_type = match role {
-            "assistant" => "assistant",
-            "system" => "system",
-            _ => "user",
-        };
-
-        messages.push(ClaudeMessage {
-            uuid: msg_id,
-            parent_uuid,
-            session_id: session_id.to_string(),
-            timestamp: created_at,
-            message_type: message_type.to_string(),
-            content: content_value,
-            usage: final_usage,
-            role: Some(role.to_string()),
-            model,
-            cost_usd: final_cost,
-            provider: Some("opencode".to_string()),
-            ..Default::default()
-        });
+        Some(files)
     }
 
-    Ok(messages)
+    let messages = storage.join("message").join(session_id);
+    let parts = storage.join("part");
+    let mut directories = Vec::new();
+    for dir in [&messages, messages.parent()?, storage, &parts] {
+        directories.push((dir.to_owned(), FileVersion::directory(dir)?));
+    }
+    let mut inputs = json_files(&messages)?;
+    inputs.sort_unstable();
+    let count = inputs.len();
+    let children: Vec<_> = inputs
+        .par_iter()
+        .with_min_len(16)
+        .map(|file| {
+            let id = file.file_stem()?.to_str()?;
+            if !is_safe_storage_id(id) {
+                return None;
+            }
+            let dir = parts.join(id);
+            // A missing part directory is still readable but an incomplete
+            // layout is not eligible for the cached tree.
+            let stamp = FileVersion::directory(&dir)?;
+            let mut paths = json_files(&dir)?;
+            // Parts sort by stem, messages by full filename. A hyphen in
+            // a longer id sorts before the dot in a shorter .json name.
+            paths.sort_by(|a, b| a.file_stem().cmp(&b.file_stem()));
+            Some(((dir, stamp), paths))
+        })
+        .collect::<Option<_>>()?;
+    let mut part_ends = Vec::with_capacity(count);
+    for (dir, paths) in children {
+        directories.push(dir);
+        inputs.extend(paths);
+        part_ends.push(inputs.len());
+    }
+    super::message_source::Version::tree(
+        inputs,
+        super::message_source::Layout::OpenCode { part_ends },
+        directories,
+    )
+}
+
+pub(super) fn read_listed_message(
+    provider: &str,
+    session_id: &str,
+    file: &Path,
+    bytes: &[u8],
+    parts: &[(PathBuf, Option<FileVersion>)],
+) -> Option<ClaudeMessage> {
+    read_legacy_message(provider, session_id, bytes, |id| {
+        if file.file_stem().and_then(|name| name.to_str()) != Some(id) {
+            return Err("Message id differs from the file name".to_owned());
+        }
+        let Some((first, _)) = parts.first() else {
+            return Ok(Vec::new());
+        };
+        let dir = first.parent().ok_or("Missing part folder")?;
+        let folder = RecordFolder::open(dir).map_err(|e| e.to_string())?;
+        parts
+            .iter()
+            .map(|(path, stamp)| {
+                let bytes = folder
+                    .read_versioned(path, *stamp)
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+            })
+            .collect()
+    })
+    .ok()
+    .flatten()
+}
+
+fn read_legacy_message(
+    provider: &str,
+    session_id: &str,
+    content: &[u8],
+    parts: impl FnOnce(&str) -> Result<Vec<Value>, String>,
+) -> Result<Option<ClaudeMessage>, String> {
+    let Ok(val) = serde_json::from_slice::<Value>(content) else {
+        return Ok(None);
+    };
+
+    let msg_id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+
+    // Timestamp is epoch ms under val["time"]["created"]
+    let created_at = val
+        .get("time")
+        .and_then(|t| t.get("created"))
+        .and_then(Value::as_u64)
+        .map(epoch_ms_to_rfc3339)
+        .unwrap_or_default();
+
+    // Real field is "modelID", not "model"
+    let model = val
+        .get("modelID")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    // parentID maps to parent_uuid
+    let parent_uuid = val
+        .get("parentID")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    // Extract usage from val["tokens"]. Parts can contain additional
+    // cache/reasoning fields, so the message-level value is merged below
+    // instead of unconditionally winning.
+    let usage = val.get("tokens").map(parse_opencode_token_usage);
+
+    // Extract cost from val["cost"]
+    let cost_usd = val.get("cost").and_then(Value::as_f64);
+
+    if msg_id.is_empty() || !is_safe_storage_id(&msg_id) {
+        return Ok(None);
+    }
+
+    let part_values = parts(&msg_id)?;
+    let (content_value, parts_usage, parts_cost) = process_parts(&part_values, &msg_id, session_id);
+
+    // Message-level input/output are aggregate values. Fill only missing
+    // fields from parts so cache/reasoning usage is retained without
+    // double-counting input/output.
+    let final_usage = merge_token_usage(usage, parts_usage);
+    let final_cost = cost_usd.or(parts_cost);
+
+    let message_type = match role {
+        "assistant" => "assistant",
+        "system" => "system",
+        _ => "user",
+    };
+
+    Ok(Some(ClaudeMessage {
+        uuid: msg_id,
+        parent_uuid,
+        session_id: session_id.to_string(),
+        timestamp: created_at,
+        message_type: message_type.to_string(),
+        content: content_value,
+        usage: final_usage,
+        role: Some(role.to_string()),
+        model,
+        cost_usd: final_cost,
+        provider: Some(provider.to_string()),
+        ..Default::default()
+    }))
 }
 
 /// Search `OpenCode` sessions for a query string
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base_path = get_base_path().ok_or_else(|| "OpenCode not found".to_string())?;
-    search_at(&base_path, OPENCODE_DB_FILE, query, limit)
+    Ok(search_at_filtered(
+        &base_path,
+        OPENCODE_DB_FILE,
+        query,
+        limit,
+        &|msg| filters.matches(msg),
+    ))
 }
 
 /// [`search`] against an explicit store root and database file.
@@ -989,6 +1117,24 @@ pub fn search_at(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_at_filtered(
+        base_path,
+        db_file,
+        query,
+        limit,
+        &|_| true,
+    ))
+}
+
+/// Kilo shares this reader but presents different project paths. Apply
+/// the caller's mapping and scope before counting a row against the cap.
+pub(super) fn search_at_filtered(
+    base_path: &str,
+    db_file: &str,
+    query: &str,
+    limit: usize,
+    accept: &dyn Fn(&mut ClaudeMessage) -> bool,
+) -> Vec<ClaudeMessage> {
     let storage_path = Path::new(&base_path).join("storage");
     let session_root = storage_path.join("session");
 
@@ -998,19 +1144,19 @@ pub fn search_at(
 
     // 1. Search SQLite
     if let Some((db_results, db_session_ids)) =
-        search_from_db(base_path, db_file, &query_lower, limit)
+        search_from_db(base_path, db_file, &query_lower, limit, accept)
     {
         searched_sessions.extend(db_session_ids);
         results.extend(db_results);
         if results.len() >= limit {
             results.truncate(limit);
-            return Ok(results);
+            return results;
         }
     }
 
     // 2. Search JSON files (skip sessions already covered by SQLite)
     if !is_non_symlink_dir(&session_root) {
-        return Ok(results);
+        return results;
     }
 
     // An unreadable legacy store must not discard the SQLite hits above.
@@ -1021,7 +1167,7 @@ pub fn search_at(
                 "OpenCode search skipped {}: {error}",
                 session_root.display()
             );
-            return Ok(results);
+            return results;
         }
     };
     for project_entry in project_entries.flatten() {
@@ -1062,13 +1208,15 @@ pub fn search_at(
             if let Ok(messages) = load_messages_at(base_path, db_file, &virtual_path) {
                 for mut msg in messages {
                     if results.len() >= limit {
-                        return Ok(results);
+                        return results;
                     }
 
                     if let Some(content) = &msg.content {
                         if super::result_evidence::content_matches(content, &query_lower) {
                             msg.project_path = Some(project_path.clone());
-                            results.push(msg);
+                            if accept(&mut msg) {
+                                results.push(msg);
+                            }
                         }
                     }
                 }
@@ -1076,7 +1224,7 @@ pub fn search_at(
         }
     }
 
-    Ok(results)
+    results
 }
 
 /// Check that a path is a real directory (not a symlink).
@@ -2037,109 +2185,103 @@ fn convert_v2_message(
 }
 
 fn load_v1_messages_with_conn(conn: &Connection, session_id: &str) -> Option<Vec<ClaudeMessage>> {
-    let mut msg_stmt = conn
+    // One ordered statement keeps messages and parts in the same SQLite
+    // snapshot. A LEFT JOIN keeps messages with no parts. Only the current
+    // message's decoded parts have to be resident while we advance the rows.
+    let mut stmt = conn
         .prepare(
-            "SELECT id, data FROM message
-             WHERE session_id = ?1
-             ORDER BY time_created, id",
+            "SELECT m.id, m.data, p.data
+         FROM message AS m LEFT JOIN part AS p ON p.message_id = m.id
+         WHERE m.session_id = ?1
+         ORDER BY m.time_created, m.id, p.id",
         )
         .ok()?;
-
-    let mut part_stmt = conn
-        .prepare(
-            "SELECT data FROM part
-             WHERE message_id = ?1
-             ORDER BY id",
-        )
-        .ok()?;
-
-    let msg_rows = msg_stmt
-        .query_map([session_id], |row| {
-            let msg_id: String = row.get(0)?;
-            let data_json: String = row.get(1)?;
-            Ok((msg_id, data_json))
-        })
-        .ok()?;
-
+    let mut rows = stmt.query([session_id]).ok()?;
     let mut messages = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    let mut parts = Vec::new();
 
-    for msg_row in msg_rows.flatten() {
-        let (msg_id, data_json) = msg_row;
-
-        let val: Value = match serde_json::from_str(&data_json) {
-            Ok(v) => v,
-            Err(_) => continue,
+    while let Some(row) = rows.next().ok()? {
+        let Ok(id) = row.get_ref(0).ok()?.as_str() else {
+            continue;
         };
-
-        let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-
-        let created_at = val
-            .get("time")
-            .and_then(|t| t.get("created"))
-            .and_then(Value::as_u64)
-            .map(epoch_ms_to_rfc3339)
-            .unwrap_or_default();
-
-        let model = val
-            .get("modelID")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let parent_uuid = val
-            .get("parentID")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let usage = val.get("tokens").map(parse_opencode_token_usage);
-
-        let cost_usd = val.get("cost").and_then(Value::as_f64);
-
-        let part_rows = part_stmt.query_map([&msg_id], |row| {
-            let part_data: String = row.get(0)?;
-            Ok(part_data)
-        });
-
-        let part_values: Vec<Value> = match part_rows {
-            Ok(rows) => rows
-                .flatten()
-                .filter_map(|data| serde_json::from_str(&data).ok())
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-
-        let (content_value, parts_usage, parts_cost) =
-            process_parts(&part_values, &msg_id, session_id);
-
-        let final_usage = merge_token_usage(usage, parts_usage);
-        let final_cost = cost_usd.or(parts_cost);
-
-        let message_type = match role {
-            "assistant" => "assistant",
-            "system" => "system",
-            _ => "user",
-        };
-
-        messages.push(ClaudeMessage {
-            uuid: msg_id,
-            parent_uuid,
-            session_id: session_id.to_string(),
-            timestamp: created_at,
-            message_type: message_type.to_string(),
-            content: content_value,
-            usage: final_usage,
-            role: Some(role.to_string()),
-            model,
-            cost_usd: final_cost,
-            provider: Some("opencode".to_string()),
-            ..Default::default()
-        });
+        if current.as_ref().is_none_or(|(msg_id, _)| msg_id != id) {
+            if let Some((msg_id, data)) = current.take() {
+                messages.extend(convert_v1_message(msg_id, &data, &parts, session_id));
+                parts.clear();
+            }
+            let Ok(data) = row.get::<_, String>(1) else {
+                continue;
+            };
+            current = Some((id.to_string(), data));
+        }
+        if let Ok(raw) = row.get_ref(2).ok()?.as_str() {
+            if let Ok(part) = serde_json::from_str(raw) {
+                parts.push(part);
+            }
+        }
     }
-
-    if messages.is_empty() {
-        None
-    } else {
-        Some(messages)
+    if let Some((msg_id, data)) = current {
+        messages.extend(convert_v1_message(msg_id, &data, &parts, session_id));
     }
+    (!messages.is_empty()).then_some(messages)
+}
+
+fn convert_v1_message(
+    msg_id: String,
+    data_json: &str,
+    parts: &[Value],
+    session_id: &str,
+) -> Option<ClaudeMessage> {
+    let val: Value = serde_json::from_str(data_json).ok()?;
+    let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+
+    let created_at = val
+        .get("time")
+        .and_then(|t| t.get("created"))
+        .and_then(Value::as_u64)
+        .map(epoch_ms_to_rfc3339)
+        .unwrap_or_default();
+
+    let model = val
+        .get("modelID")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let parent_uuid = val
+        .get("parentID")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let usage = val.get("tokens").map(parse_opencode_token_usage);
+
+    let cost_usd = val.get("cost").and_then(Value::as_f64);
+
+    let (content_value, parts_usage, parts_cost) = process_parts(parts, &msg_id, session_id);
+
+    let final_usage = merge_token_usage(usage, parts_usage);
+    let final_cost = cost_usd.or(parts_cost);
+
+    let message_type = match role {
+        "assistant" => "assistant",
+        "system" => "system",
+        _ => "user",
+    };
+
+    Some(ClaudeMessage {
+        uuid: msg_id,
+        parent_uuid,
+        session_id: session_id.to_string(),
+        timestamp: created_at,
+        message_type: message_type.to_string(),
+        content: content_value,
+        usage: final_usage,
+        role: Some(role.to_string()),
+        model,
+        cost_usd: final_cost,
+        provider: Some("opencode".to_string()),
+        ..Default::default()
+    })
 }
 
 /// Returns `(matching_messages, searched_session_ids)` for dedup with JSON search.
@@ -2148,6 +2290,7 @@ fn search_from_db(
     db_file: &str,
     query_lower: &str,
     limit: usize,
+    accept: &dyn Fn(&mut ClaudeMessage) -> bool,
 ) -> Option<(Vec<ClaudeMessage>, HashSet<String>)> {
     let conn = open_db(base_path, db_file)?;
     let schema = StoreSchema::read(&conn).ok()?;
@@ -2209,7 +2352,9 @@ fn search_from_db(
                 if let Some(content) = &msg.content {
                     if super::result_evidence::content_matches(content, query_lower) {
                         msg.project_path = project_path.cloned();
-                        results.push(msg);
+                        if accept(&mut msg) {
+                            results.push(msg);
+                        }
                     }
                 }
             }
@@ -2289,8 +2434,8 @@ fn get_latest_session_time(sessions_dir: &Path) -> Option<String> {
             continue;
         }
 
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&content) {
+        if let Ok(content) = read_history_bytes(&path) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&content) {
                 // Timestamps are epoch ms under val["time"]["updated"] or val["time"]["created"]
                 let time_obj = val.get("time");
                 let updated = time_obj
@@ -2312,6 +2457,7 @@ fn get_latest_session_time(sessions_dir: &Path) -> Option<String> {
 
 fn read_message_parts(parts_dir: &Path) -> Result<Vec<Value>, String> {
     let mut parts: Vec<(String, Value)> = Vec::new();
+    let folder = RecordFolder::open(parts_dir).map_err(|e| e.to_string())?;
 
     for entry in fs::read_dir(parts_dir)
         .map_err(|e| e.to_string())?
@@ -2325,12 +2471,12 @@ fn read_message_parts(parts_dir: &Path) -> Result<Vec<Value>, String> {
             continue;
         }
 
-        let content = match fs::read_to_string(&path) {
+        let content = match folder.read(&path) {
             Ok(c) => c,
             Err(_) => continue,
         };
 
-        let val: Value = match serde_json::from_str(&content) {
+        let val: Value = match serde_json::from_slice(&content) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -2754,6 +2900,92 @@ fn extract_tool_result_from_state(part: &Value, status: &str) -> Option<(Value, 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_window_tracks_the_whole_tree_and_rejects_unexpected_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let messages = storage.join("message/ses_1");
+        let parts = storage.join("part/msg_1");
+        fs::create_dir_all(&messages).unwrap();
+        fs::create_dir_all(&parts).unwrap();
+        let msg = messages.join("msg_1.json");
+        fs::write(&msg, r#"{"id":"msg_1","role":"user"}"#).unwrap();
+        let version = || legacy_message_source(&storage, "ses_1").unwrap();
+        let read = |v: &super::super::message_source::Version| {
+            v.read_tree("opencode", "opencode://p/ses_1")
+        };
+        let empty = version();
+        assert_eq!(read(&empty).unwrap().len(), 1);
+        let part = parts.join("prt_1.json");
+        fs::write(&part, r#"{"type":"text","text":"one"}"#).unwrap();
+        let first = version();
+        assert_ne!(first, empty);
+        assert_eq!(
+            read(&first).unwrap()[0].content.as_ref().unwrap()[0]["text"],
+            "one"
+        );
+        fs::write(&part, r#"{"type":"text","text":"two+more"}"#).unwrap();
+        assert_ne!(first, version());
+        fs::write(
+            parts.join("prt_1-2.json"),
+            r#"{"type":"text","text":"sibling"}"#,
+        )
+        .unwrap();
+        let listed = read(&version()).unwrap();
+        let direct = load_messages_at(
+            dir.path().to_str().unwrap(),
+            "missing.db",
+            "opencode://p/ses_1",
+        )
+        .unwrap();
+        assert_eq!(listed[0].content, direct[0].content);
+        fs::remove_file(&part).unwrap();
+        assert_ne!(first, version());
+        fs::write(&msg, r#"{"id":"different","role":"user"}"#).unwrap();
+        assert!(read(&version()).is_none());
+        fs::write(&msg, "{").unwrap();
+        assert!(read(&version()).is_none());
+    }
+
+    #[test]
+    fn legacy_reader_preserves_file_order_and_skips_bad_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("storage");
+        let messages = storage.join("message/ses_1");
+        fs::create_dir_all(&messages).unwrap();
+        for i in (0..96).rev() {
+            let name = format!("msg_{i:03}");
+            let file = messages.join(format!("{name}.json"));
+            if i == 24 {
+                fs::write(file, "{").unwrap();
+            } else {
+                let id = if i == 50 { "msg_other" } else { &name };
+                fs::write(file, json!({"id":id,"role":"user"}).to_string()).unwrap();
+                let parts = storage.join("part").join(id);
+                fs::create_dir_all(&parts).unwrap();
+                for p in ["b", "a"] {
+                    fs::write(
+                        parts.join(format!("{p}.json")),
+                        json!({"type":"text","text":p}).to_string(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let rows = load_messages_at(
+            root.path().to_str().unwrap(),
+            "missing.db",
+            "opencode://p/ses_1",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 95);
+        assert_eq!(rows[24].uuid, "msg_025");
+        assert_eq!(rows[49].uuid, "msg_other");
+        assert_eq!(rows[94].uuid, "msg_095");
+        assert_eq!(rows[49].content.as_ref().unwrap()[0]["text"], "a");
+    }
 
     #[test]
     fn normalizes_lowercase_tool_names() {
@@ -3280,6 +3512,35 @@ mod tests {
     }
 
     #[test]
+    fn v1_grouped_parts_keep_ties_empty_messages_and_skip_bad_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = create_test_db(dir.path());
+        conn.execute_batch(
+            r#"
+            INSERT INTO message VALUES
+            ('two','s',1,1,'{"role":"assistant"}'),
+            ('one','s',1,1,'{"role":"user"}'),
+            ('bad','s',2,2,'bad json'),
+            ('other','other-session',3,3,'{}');
+            INSERT INTO part VALUES
+            ('b','one','s',1,1,'{"type":"text","text":"second"}'),
+            ('z','one','s',1,1,'bad json'),
+            ('a','one','s',1,1,'{"type":"text","text":"first"}'),
+            ('c','bad','s',2,2,'{"type":"text","text":"skip"}');
+        "#,
+        )
+        .unwrap();
+        let messages = load_v1_messages_with_conn(&conn, "s").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].uuid, "one");
+        let content = messages[0].content.as_ref().unwrap();
+        assert_eq!(content[0]["text"], "first");
+        assert_eq!(content[1]["text"], "second");
+        assert_eq!(messages[1].uuid, "two");
+        assert!(messages[1].content.is_none());
+    }
+
+    #[test]
     fn sqlite_load_messages_reads_from_db() {
         let tmp = tempfile::tempdir().unwrap();
         let conn = create_test_db(tmp.path());
@@ -3343,6 +3604,7 @@ mod tests {
             OPENCODE_DB_FILE,
             "hello from user",
             10,
+            &|_| true,
         )
         .unwrap();
         assert!(!results.is_empty());
@@ -3354,6 +3616,7 @@ mod tests {
             OPENCODE_DB_FILE,
             "nonexistent_xyz",
             10,
+            &|_| true,
         );
         assert!(none_result.is_none());
     }
@@ -4086,7 +4349,7 @@ mod v2_tests {
         );
 
         let (results, sessions) =
-            search_from_db(&store.base, OPENCODE_DB_FILE, "needle", 50).unwrap();
+            search_from_db(&store.base, OPENCODE_DB_FILE, "needle", 50, &|_| true).unwrap();
         let mut hit: Vec<&str> = results.iter().map(|m| m.uuid.as_str()).collect();
         hit.sort_unstable();
         assert_eq!(hit, ["msg_n1", "msg_o1"]);
@@ -4107,7 +4370,8 @@ mod v2_tests {
             blocks(&store.messages("ses_both")[0])[0]["text"],
             "legacy needle"
         );
-        let (results, _) = search_from_db(&store.base, OPENCODE_DB_FILE, "needle", 10).unwrap();
+        let (results, _) =
+            search_from_db(&store.base, OPENCODE_DB_FILE, "needle", 10, &|_| true).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].uuid, "msg_1");
     }
@@ -4243,7 +4507,8 @@ mod v2_tests {
             [],
         ).unwrap();
 
-        let (results, _) = search_from_db(&store.base, OPENCODE_DB_FILE, "needle", 10).unwrap();
+        let (results, _) =
+            search_from_db(&store.base, OPENCODE_DB_FILE, "needle", 10, &|_| true).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].uuid, "msg_a");
     }

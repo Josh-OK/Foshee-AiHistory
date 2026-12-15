@@ -21,6 +21,7 @@
 //! - **Relaunch.** Only `main` is created at launch, with its saved frame and
 //!   tabs; the other windows of the last run are not reopened.
 
+use crate::commands::watcher::WatcherState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -235,6 +236,7 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         }
         WindowEvent::Destroyed => {
             app.state::<AppWindows>().lock().closed(label);
+            app.state::<WatcherState>().selected.set(label, None);
             crate::menu::window_closed(app, label);
         }
         _ => {}
@@ -286,6 +288,21 @@ pub async fn open_window(
     crate::window_state::restore_and_track_window(&app, &created, Some(&window));
     log::info!("window {label} opened from {}", window.label());
     Ok(label)
+}
+
+/// A key for comparison with *already validated* page reads. A window
+/// cannot supply a label, add a watch root or trigger a read with this call.
+#[tauri::command]
+pub fn set_window_session(
+    window: WebviewWindow,
+    watcher: State<'_, WatcherState>,
+    session_path: Option<String>,
+) -> Result<(), String> {
+    if let Some(key) = &session_path {
+        check_field("sessionPath", key)?;
+    }
+    watcher.selected.set(window.label(), session_path);
+    Ok(())
 }
 
 /// What the calling window was opened for: `None` for `main` and a window

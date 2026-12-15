@@ -6,7 +6,7 @@
  */
 
 import { useMemo, useCallback, useLayoutEffect, useRef } from "react";
-import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, useVirtualizer, type Range, type VirtualItem } from "@tanstack/react-virtual";
 import { useTranscriptWheelBoundary, useTranscriptWheelTransaction } from "./useTranscriptWheelTransaction";
 import type { ClaudeMessage } from "../../../types";
 import type {
@@ -26,6 +26,21 @@ import {
   MIN_ROW_HEIGHT,
 } from "../helpers/heightEstimation";
 
+// Tall rows can put many screens of Markdown outside the viewport. Keep two
+// ranges on each side, with at least four neighbours for scroll corrections.
+// Preserve the full buffer for short lists, which can mount in a single pass.
+function transcriptRange(range: Range): number[] {
+  const visible = range.endIndex - range.startIndex + 1;
+  const overscan = Math.max(4, visible * 2);
+  // A shrinking list can leave a logical offset past the new end. The last
+  // row alone cannot tell us how far back the browser clamped the viewport.
+  const atLastRow = range.startIndex === range.count - 1;
+  if (atLastRow || range.count <= 2 * range.overscan + 1 || overscan >= range.overscan) {
+    return defaultRangeExtractor(range);
+  }
+  return defaultRangeExtractor({ ...range, overscan });
+}
+
 interface UseMessageVirtualizationOptions {
   messages: ClaudeMessage[];
   agentTaskGroups: Map<string, AgentTaskGroupResult>;
@@ -41,6 +56,8 @@ interface UseMessageVirtualizationOptions {
   isCaptureMode?: boolean;
   /** Whether the viewer is currently showing a subagent session. */
   isInSubagent?: boolean;
+  /** Rows that render highlighted text instead of their normal preview. */
+  matchedUuids?: ReadonlySet<string>;
   /** Height before the virtual list inside the same scroll viewport. */
   scrollMargin?: number;
   /** Called once after a whole owned wheel batch physically released. */
@@ -70,39 +87,20 @@ export const useMessageVirtualization = ({
   taskOperationGroups,
   taskOperationMemberUuids,
   getScrollElement,
-  hiddenMessageIds = [],
+  hiddenMessageIds,
   isCaptureMode = false,
   isInSubagent = false,
+  matchedUuids,
   scrollMargin = 0,
   onWheelRelease,
 }: UseMessageVirtualizationOptions): UseMessageVirtualizationReturn => {
-  // Only apply hidden filter when in capture mode (hybrid approach)
-  const effectiveHiddenIds = useMemo(
-    () => (isCaptureMode ? hiddenMessageIds : []),
-    [isCaptureMode, hiddenMessageIds]
-  );
-
-  // Flatten message tree with group information
-  const flattenedMessages = useMemo(
+  // With capture off, an absent or newly allocated list of hidden IDs
+  // must not invalidate every row and the UUID index on each render.
+  const effectiveHiddenIds = isCaptureMode ? hiddenMessageIds : undefined;
+  const { flattenedMessages, projectionId } = useMemo(
     () => {
-      if (import.meta.env.DEV && messages.length > 0) {
-        const start = performance.now();
-        const result = flattenMessageTree({
-          messages,
-          agentTaskGroups,
-          agentTaskMemberUuids,
-          agentProgressGroups,
-          agentProgressMemberUuids,
-          taskOperationGroups,
-          taskOperationMemberUuids,
-          hiddenMessageIds: effectiveHiddenIds,
-        });
-        if (import.meta.env.DEV) {
-          console.debug(`[useMessageVirtualization] flattenMessageTree: ${messages.length} → ${result.length} items (${effectiveHiddenIds.length} hidden), ${(performance.now() - start).toFixed(1)}ms`);
-        }
-        return result;
-      }
-      return flattenMessageTree({
+      const start = import.meta.env.DEV ? performance.now() : 0;
+      const rows = flattenMessageTree({
         messages,
         agentTaskGroups,
         agentTaskMemberUuids,
@@ -112,6 +110,10 @@ export const useMessageVirtualization = ({
         taskOperationMemberUuids,
         hiddenMessageIds: effectiveHiddenIds,
       });
+      if (import.meta.env.DEV && messages.length > 0) {
+        console.debug(`[useMessageVirtualization] flattenMessageTree: ${messages.length} → ${rows.length} items (${effectiveHiddenIds?.length ?? 0} hidden), ${(performance.now() - start).toFixed(1)}ms`);
+      }
+      return { flattenedMessages: rows, projectionId: {} };
     },
     [
       messages,
@@ -159,15 +161,12 @@ export const useMessageVirtualization = ({
     [flattenedMessages]
   );
 
-  // Initialize virtualizer
-  // A lease token avoids retaining an old message list in a scheduled callback.
-  // Filter/group changes can replace the projection without changing its count.
-  const wheelHiddenIds = isCaptureMode ? hiddenMessageIds : null;
-  const wheelOwner = useMemo(() => ({}), [
-    messages, wheelHiddenIds, isCaptureMode, isInSubagent,
-    agentTaskGroups, agentTaskMemberUuids, agentProgressGroups,
-    agentProgressMemberUuids, taskOperationGroups, taskOperationMemberUuids,
-  ]);
+  // Keep the same lifetime as the rows without retaining the old messages
+  // in a scheduled wheel callback. These two modes also affect row layout.
+  const wheelOwner = useMemo(
+    () => ({ projectionId, isCaptureMode, isInSubagent }),
+    [projectionId, isCaptureMode, isInSubagent]
+  );
   const wheelTransaction = useTranscriptWheelTransaction(wheelOwner, onWheelRelease);
   const virtualizer = useVirtualizer({
     count: flattenedMessages.length,
@@ -175,6 +174,7 @@ export const useMessageVirtualization = ({
     estimateSize,
     getItemKey,
     overscan: VIRTUALIZER_OVERSCAN,
+    rangeExtractor: transcriptRange,
     scrollMargin,
     observeElementOffset: wheelTransaction.observeOffset,
     scrollToFn: wheelTransaction.scrollToFn,
@@ -213,6 +213,7 @@ export const useMessageVirtualization = ({
 
   const mountedRowKeys = useRef(new WeakMap<Element, VirtualItem["key"]>());
   const measuredCount = useRef(flattenedMessages.length);
+  const measuredMatches = useRef(matchedUuids);
   useTranscriptWheelBoundary(virtualizer, wheelTransaction);
   useLayoutEffect(() => {
     const countChanged = measuredCount.current !== flattenedMessages.length;
@@ -226,18 +227,26 @@ export const useMessageVirtualization = ({
     // restore's next pass. Leave them unmarked; rows still mounted after the
     // restore are reconciled then.
     if (countChanged && virtualizer.isScrolling && !wheelTransaction.active.current) return;
+    const previousMatches = measuredMatches.current;
+    measuredMatches.current = matchedUuids;
     const measurements: { index: number; height: number }[] = [];
     for (const [key, node] of virtualizer.elementsCache) {
       const index = virtualizer.indexFromElement(node);
       // A removed/reindexed node must not resize the new occupant of its index.
       if (!node.isConnected || !Number.isInteger(index) || index < 0 ||
           index >= virtualizer.options.count || virtualizer.options.getItemKey(index) !== key) continue;
-      if (mountedRowKeys.current.get(node) === key) continue;
+      // Switching Markdown/previews to highlighted text can resize many
+      // mounted rows at once. Reconcile just those changes in one layout
+      // pass, before observer callbacks mount another range mid-delivery.
+      const mounted = mountedRowKeys.current.get(node) === key;
+      const highlightChanged = mounted && previousMatches !== matchedUuids &&
+        typeof key === "string" && previousMatches?.has(key) !== matchedUuids?.has(key);
+      if (mounted && !highlightChanged) continue;
       mountedRowKeys.current.set(node, key);
       // Idle refs already measure synchronously. During wheel scrolling core
       // skips that read; reconcile each new node/key once before paint instead
       // of waiting for RO (and another estimated range to mount).
-      if (virtualizer.isScrolling) {
+      if (virtualizer.isScrolling || highlightChanged) {
         measurements.push({ index, height: virtualizer.options.measureElement(node, undefined, virtualizer) });
       }
     }

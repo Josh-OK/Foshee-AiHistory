@@ -9,7 +9,12 @@ import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ClaudeMessage, ClaudeSession, MessagePage } from "@/types";
 
-const dom = vi.hoisted(() => ({ viewport: null as HTMLElement | null, attach: null as ((node: HTMLElement) => void) | null }));
+const matchScrollPendingRef = vi.hoisted(() => ({ current: false }));
+const dom = vi.hoisted(() => ({
+  positioning: false,
+  viewport: null as HTMLElement | null,
+  attach: null as ((node: HTMLElement) => void) | null,
+}));
 
 vi.mock("../utils/platform", async (importOriginal) => ({
   ...await importOriginal<typeof import("../utils/platform")>(),
@@ -42,11 +47,12 @@ vi.mock("overlayscrollbars-react", () => ({
 
 vi.mock("@/components/MessageViewer/hooks/useScrollNavigation", () => ({
   useScrollNavigation: ({ selectedSessionId }: { selectedSessionId?: string }) => ({
+    matchScrollPendingRef,
     showScrollToTop: false,
     showScrollToBottom: false,
     scrollToTop: vi.fn(),
     scrollToBottom: vi.fn(),
-    scrollReadyForSessionId: selectedSessionId ?? null,
+    scrollReadyForSessionId: dom.positioning ? null : selectedSessionId ?? null,
   }),
 }));
 vi.mock("@/components/MessageViewer/hooks/usePromptJump", () => ({ usePromptJump: () => {} }));
@@ -78,6 +84,7 @@ vi.mock("@/components/MessageViewer/components/VirtualizedMessageRow", async () 
         virtualRow: { index: number; start: number };
         item: Parameters<typeof estimateMessageHeight>[0];
         translateOffset: number;
+        searchQuery?: string;
         isInSubagent?: boolean;
       },
       ref: React.Ref<HTMLDivElement>,
@@ -87,6 +94,7 @@ vi.mock("@/components/MessageViewer/components/VirtualizedMessageRow", async () 
         ref,
         "data-index": virtualRow.index,
         "data-uuid": item.type === "message" ? item.message.uuid : undefined,
+        "data-query": props.searchQuery,
         "data-height": estimateMessageHeight(item, isInSubagent),
         style: { position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${virtualRow.start - translateOffset}px)` },
       });
@@ -123,6 +131,9 @@ function transport(sessions: ClaudeSession[]) {
   const fixtures = new Map(sessions.map((s) => [s.file_path, records(s)]));
   const requests: { args: PageArgs; reply: () => Promise<void> }[] = [];
   vi.stubGlobal("fetch", vi.fn((url: string, init: RequestInit) => {
+    if (url.endsWith("/get_conversation_branches")) {
+      return Promise.resolve(new Response(JSON.stringify({ points: [], options: [], membership: {} })));
+    }
     if (url.endsWith("/get_session_subagents")) return Promise.resolve(new Response("[]"));
     expect(url).toBe("http://fixture.local/api/load_provider_messages_paginated");
     const args = JSON.parse(init.body as string) as PageArgs;
@@ -199,7 +210,8 @@ async function viewerFixture(sessions = [session("current")]) {
     await requests[before]!.reply();
     await act(async () => { await opening; });
   };
-  const sizerHeight = () => parseFloat(dom.viewport?.querySelector<HTMLElement>('div[style*="position: relative"]')?.style.height ?? "0");
+  const sizer = () => dom.viewport?.querySelector<HTMLElement>('div[style*="position: relative"]');
+  const sizerHeight = () => parseFloat(sizer()?.style.height ?? "0");
   dom.attach = (node) => {
     Object.defineProperties(node, {
       clientHeight: { value: VIEWPORT_HEIGHT }, offsetHeight: { value: VIEWPORT_HEIGHT }, offsetWidth: { value: 1000 },
@@ -231,7 +243,7 @@ async function viewerFixture(sessions = [session("current")]) {
   };
   const wheel = (deltaY: number) => { const event = dispatchWheel(deltaY); frame(); return event; };
   const olderRequests = () => requests.filter((request) => request.args.offset > 0);
-  return { store, view, get viewport() { return current(); }, requests, olderRequests, releases, native, wheel, dispatchWheel, frame, open, sizerHeight };
+  return { store, view, get viewport() { return current(); }, requests, olderRequests, releases, native, wheel, dispatchWheel, frame, open, sizer, sizerHeight };
 }
 
 beforeEach(() => {
@@ -245,10 +257,44 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  matchScrollPendingRef.current = false;
   dom.viewport = null;
+  dom.positioning = false;
   dom.attach = null;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("measures an entire short transcript while its initial position is still hidden", async () => {
+  const next = { ...session("short"), message_count: 10 };
+  const f = await viewerFixture([session("current"), next]);
+  dom.positioning = true;
+  await f.open(next);
+  expect(f.viewport.querySelectorAll("[data-uuid]")).toHaveLength(10);
+  expect(f.viewport.querySelector('[data-uuid="short-9"]')).not.toBeNull();
+  expect(f.olderRequests()).toHaveLength(0);
+});
+
+it("positions the tail while hidden, then reveals the long list without a fade", async () => {
+  const next = session("next");
+  const f = await viewerFixture([session("current"), next]);
+  dom.positioning = true;
+  await f.open(next);
+  expect(f.sizerHeight()).toBeGreaterThan(VIEWPORT_HEIGHT);
+  expect(f.sizer()?.style.opacity).toBe("0");
+  expect(f.viewport.querySelector("[data-index]")).toBeNull();
+
+  f.native(f.sizerHeight() - VIEWPORT_HEIGHT);
+  dom.positioning = false;
+  act(() => f.store.setState({ messages: [...f.store.getState().messages] }));
+  const list = f.sizer()!;
+  expect(list.style.opacity).toBe("1");
+  // Starting a search can replace the page while this full-height element
+  // is still fading. The size can span many screens in WKWebView.
+  expect(getComputedStyle(list).transition).not.toMatch(/\b(opacity|all)\b/);
+  expect(f.viewport.querySelector('[data-uuid="next-999"]')).not.toBeNull();
+  expect(f.viewport.querySelector('[data-uuid="next-800"]')).toBeNull();
+  expect(f.olderRequests()).toHaveLength(0);
 });
 
 it("loads the earlier page once after an owned wheel releases near the top without a native scroll", async () => {
@@ -338,6 +384,166 @@ it("applies the same restoring check to a release during the prepend restore", a
   expect(f.viewport.scrollTop).toBeLessThan(300);
   await tick();
   expect(f.olderRequests()).toHaveLength(1);
+});
+
+it("keeps unrelated rows in their normal layout during a search", async () => {
+  const f = await viewerFixture();
+  const row = f.viewport.querySelector<HTMLElement>("[data-uuid]")!;
+  const messageUuid = row.dataset.uuid!;
+  const messageIndex = f.store.getState().messages.findIndex((m) => m.uuid === messageUuid);
+  expect(messageIndex).toBeGreaterThanOrEqual(0);
+  act(() => f.store.setState({
+    sessionSearch: {
+      ...f.store.getState().sessionSearch,
+      query: "needle",
+      matches: [{ messageUuid, messageIndex, matchIndex: 0, matchCount: 1 }],
+      currentMatchIndex: 0,
+    },
+  }));
+  expect(f.viewport.querySelectorAll("[data-uuid]").length).toBeGreaterThan(1);
+  const marked = [...f.viewport.querySelectorAll<HTMLElement>('[data-query="needle"]')];
+  expect(marked.map((node) => node.dataset.uuid)).toEqual([messageUuid]);
+});
+
+it("passes the query to a retained tool result even without an indexed hit", async () => {
+  const f = await viewerFixture();
+  const row = f.viewport.querySelector<HTMLElement>("[data-uuid]")!;
+  const uuid = row.dataset.uuid!;
+  act(() => f.store.setState((state) => ({
+    messages: state.messages.map((message) => message.uuid !== uuid ? message : {
+      ...message,
+      content: "",
+      toolUseResult: { type: "terminal_stream", output: "done", content: { nested: ["needle"] } },
+    }),
+    sessionSearch: { ...state.sessionSearch, query: "needle", matches: [], currentMatchIndex: -1 },
+  })));
+  const marked = [...f.viewport.querySelectorAll<HTMLElement>('[data-query="needle"]')];
+  expect(marked.map((node) => node.dataset.uuid)).toEqual([uuid]);
+  expect(f.store.getState().sessionSearch.matches).toEqual([]);
+});
+
+it("keeps unsuccessful search feedback outside the transcript and its pagination header", async () => {
+  const f = await viewerFixture();
+  const headerButton = f.viewport.querySelector("button");
+  expect(headerButton).not.toBeNull();
+  const search = f.view.getByRole("search");
+  const start = f.viewport.scrollTop;
+  const pending = { ...f.store.getState().sessionSearch, query: "not-in-this-log", isSearching: true };
+  act(() => f.store.setState({ sessionSearch: pending }));
+  expect(f.viewport.contains(headerButton)).toBe(true);
+  expect(search.querySelector('[role="status"]')).toBeNull();
+  act(() => f.store.setState({ sessionSearch: { ...pending, isSearching: false } }));
+  await tick();
+  const feedback = search.querySelector('[role="status"]');
+  expect(feedback?.textContent).toMatch(/\S/);
+  expect(feedback?.textContent).not.toMatch(/\d+\/\d+/);
+  expect(f.viewport.contains(headerButton)).toBe(true);
+  expect(f.viewport.scrollTop).toBe(start);
+  act(() => f.store.getState().clearSessionSearch());
+  expect(search.querySelector('[role="status"]')).toBeNull();
+  expect(f.requests).toHaveLength(1);
+});
+
+it("does not page back to a live search result until the reader requests it", async () => {
+  const f = await viewerFixture();
+  const ensure = vi.fn(async () => true);
+  act(() => f.store.setState({
+    ensureMessageLoaded: ensure,
+    sessionSearch: {
+      ...f.store.getState().sessionSearch, query: "message",
+      matches: [{ messageUuid: "current-4", messageIndex: 4, matchIndex: 0, matchCount: 1 }],
+      currentMatchIndex: 0, preserveScroll: true,
+    },
+  }));
+  await tick();
+  expect(ensure).not.toHaveBeenCalled();
+  expect(f.store.getState().messages[0]?.uuid).toBe("current-800");
+  await act(async () => f.store.getState().goToNextMatch());
+  expect(ensure).toHaveBeenCalledExactlyOnceWith("current-4");
+});
+
+it("tracks the latest match during a slow search and respects a later jump to the end", async () => {
+  const f = await viewerFixture();
+  const matches = [0, 300].map((messageIndex) => ({
+    messageUuid: "current-" + messageIndex, messageIndex, matchIndex: 0, matchCount: 1,
+  }));
+  const pending = new Map<string, (ok: boolean) => void>();
+  const ensure = vi.fn((uuid: string) => new Promise<boolean>((resolve) => pending.set(uuid, resolve)));
+  const choose = (currentMatchIndex: number) => {
+    act(() => f.store.setState({
+      ensureMessageLoaded: ensure,
+      sessionSearch: { ...f.store.getState().sessionSearch, query: "message", matches, currentMatchIndex },
+    }));
+  };
+  choose(0);
+  choose(1);
+  expect(ensure.mock.calls.map(([id]) => id)).toEqual(["current-0", "current-300"]);
+  await act(async () => {
+    pending.get("current-0")?.(false);
+    f.store.setState({
+      messages: records(session("current")).slice(200, 400),
+      pagination: { ...f.store.getState().pagination, newerOffset: 600, currentOffset: 800, hasMore: true },
+    });
+    pending.get("current-300")?.(true);
+  });
+  await act(async () => { void f.store.getState().loadNewerMessages(true); });
+  await tick();
+  await f.requests.at(-1)!.reply();
+  expect(f.store.getState().messages[0]?.uuid).toBe("current-800");
+  expect(ensure).toHaveBeenCalledTimes(2);
+
+  // An explicit re-selection may target the same index (e.g. one match).
+  act(() => f.store.getState().goToMatchIndex(1));
+  expect(ensure).toHaveBeenCalledTimes(3);
+  expect(ensure).toHaveBeenLastCalledWith("current-300");
+  await act(async () => pending.get("current-300")?.(false));
+});
+
+it("ignores stale edge events while revealing a match and resumes paging once it is visible", async () => {
+  const f = await viewerFixture();
+  const all = records(session("current"));
+  matchScrollPendingRef.current = true;
+  act(() => f.store.setState({
+    messages: all.slice(200, 400),
+    pagination: { ...f.store.getState().pagination, newerOffset: 600, currentOffset: 800, hasMore: true },
+  }));
+
+  // The previous window was at the bottom. Its queued event can arrive
+  // after replacement but before the virtualizer scrolls to the middle.
+  const bottom = f.sizerHeight() - VIEWPORT_HEIGHT - 40;
+  f.native(bottom);
+  f.native(20);
+  await tick();
+  expect(f.requests).toHaveLength(1);
+
+  matchScrollPendingRef.current = false;
+  f.native(bottom);
+  await tick();
+  expect(f.requests).toHaveLength(2);
+  expect(f.requests[1]?.args).toMatchObject({ offset: 400, limit: 200 });
+  await f.requests[1]!.reply();
+});
+
+it("allows a historical window to scroll forward or jump back to the newest page", async () => {
+  const f = await viewerFixture();
+  const all = records(session("current"));
+  act(() => f.store.setState({
+    messages: all.slice(0, 200),
+    pagination: { ...f.store.getState().pagination, newerOffset: 800, currentOffset: 1000, hasMore: false },
+  }));
+  f.native(f.sizerHeight() - VIEWPORT_HEIGHT - 40);
+  await tick();
+  expect(f.requests[1]?.args).toMatchObject({ offset: 600, limit: 200 });
+  await f.requests[1]!.reply();
+  expect(f.store.getState().messages.map((message) => message.uuid)).toEqual(all.slice(0, 400).map((message) => message.uuid));
+  const jump = f.view.getByTestId("message-scroll-buttons").querySelector("button");
+  expect(jump).toBeTruthy();
+  act(() => jump!.click());
+  await tick();
+  expect(f.requests[2]?.args).toMatchObject({ offset: 0, limit: 200 });
+  await f.requests[2]!.reply();
+  expect(f.store.getState().pagination.newerOffset ?? 0).toBe(0);
+  expect(f.store.getState().messages[0]?.uuid).toBe("current-800");
 });
 
 it("does not request when no earlier page remains", async () => {

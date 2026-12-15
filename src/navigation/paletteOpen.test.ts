@@ -18,7 +18,7 @@ vi.mock("sonner", () => ({ toast: { error: toastError } }));
 vi.mock("./openSessionRef", () => ({ openSessionRef: vi.fn() }));
 vi.mock("./tabs", () => ({ openInNewTab: vi.fn() }));
 
-const project = (path: string, provider = "codex"): ClaudeProject => ({
+const project = (path: string, provider: ClaudeProject["provider"] = "codex"): ClaudeProject => ({
   path, provider, name: "app", actual_path: path, session_count: 1,
   message_count: 1, last_modified: "",
 });
@@ -27,9 +27,9 @@ const session = (owner: ClaudeProject): ClaudeSession => ({
   project_name: "app", message_count: 1, first_message_time: "", last_message_time: "",
   last_modified: "", has_tool_use: false, has_errors: false, provider: owner.provider,
 });
-const hit = (extra: Partial<ClaudeMessage> = {}): ClaudeMessage => ({
+const hit = (extra: Partial<Extract<ClaudeMessage, { type: "user" }>> = {}): ClaudeMessage => ({
   uuid: "message-target", sessionId: "shared-id", projectName: "app", provider: "codex",
-  type: "user", timestamp: "", content: "needle", ...extra,
+  type: "user", role: "user", timestamp: "", content: "needle", ...extra,
 });
 
 beforeEach(() => {
@@ -46,7 +46,7 @@ describe("message result project identity", () => {
   it("opens the exact project even when a loaded session has the same ID", async () => {
     const target = state.projects[1]!;
     expect(await openMessageResult(hit({ projectPath: target.path }))).toBe(true);
-    expect(loadSessions).toHaveBeenCalledExactlyOnceWith(target, false);
+    expect(loadSessions).toHaveBeenCalledExactlyOnceWith(target, false, ["shared-id"]);
     expect(state.navigate).toHaveBeenCalledWith(
       { view: "conversation", project: target, session: session(target), messageId: "message-target" }, { epoch: 1 },
     );
@@ -70,7 +70,7 @@ describe("message result project identity", () => {
     target.path_status = "unavailable";
     state.projects.push(target);
     expect(await openMessageResult(hit({ provider: "claude", projectPath: target.path }))).toBe(true);
-    expect(loadSessions).toHaveBeenCalledExactlyOnceWith(target, false);
+    expect(loadSessions).toHaveBeenCalledExactlyOnceWith(target, false, ["shared-id"]);
     expect(state.navigate).toHaveBeenCalledWith(expect.objectContaining({ project: target }), { epoch: 1 });
   });
 

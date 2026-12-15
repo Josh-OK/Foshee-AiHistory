@@ -63,6 +63,7 @@ pub mod kiro;
 /// provider id.
 mod kiro_files;
 pub mod llm;
+pub(crate) mod message_source;
 pub mod ompi;
 pub mod opencode;
 pub mod openhands;
@@ -78,6 +79,8 @@ pub mod qoder;
 pub mod qwen;
 /// What a provider scan could not read; collected for usage coverage.
 pub mod scan_report;
+mod search_hits;
+mod summary_cache;
 pub mod trae;
 pub mod vibe;
 pub mod vscode;

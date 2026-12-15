@@ -194,6 +194,11 @@ beforeEach(() => {
         return [];
       case "get_recent_edits":
         return { files: [], total_edits_count: 0, unique_files_count: 0, offset: 0, limit: 50, has_more: false };
+      case "search_session_messages": {
+        const path = String(args.sessionPath);
+        await held(`find:${path}`);
+        return [{ messageUuid: message(path, 0).uuid, messageIndex: 0, matchCount: 1 }];
+      }
       case "load_provider_messages": {
         const path = String(args.sessionPath);
         await held(`full:${path}`);
@@ -245,7 +250,7 @@ const tag = (value: unknown): unknown => {
 };
 const tagged = (fields: string[]) => Object.fromEntries(fields.map((f) => [f, tag(pick([f])[f])]));
 /** What every `reset` field holds on a switch: its initial value; the find keeps its filter type. */
-const resetValues = () => ({
+const resetValues = (): Record<string, unknown> => ({
   ...Object.fromEntries(fieldsOf("reset").map((f) => [f, (pristine as unknown as Record<string, unknown>)[f]])),
   sessionSearch: createEmptySearchState(state().sessionSearch.filterType),
 });
@@ -649,11 +654,11 @@ describe("a tab's transcript state: search and capture (review #5)", () => {
 
   it("a search still running for tab 1 does not land in tab 2 on the same conversation", async () => {
     await open(A, A1);
-    hold(`full:${A1.file_path}`);
+    hold(`find:${A1.file_path}`);
     const searching = state().setSessionSearchQuery("x");
     await openInNewTab(() => open(A, A1));
 
-    release(`full:${A1.file_path}`);
+    release(`find:${A1.file_path}`);
     await searching;
     expect(state().sessionSearch.query).toBe("");
     expect(state().sessionSearch.matches).toEqual([]);
@@ -914,7 +919,7 @@ describe("a per-document load failing never raises the app error (sweep)", () =>
       await state().loadGlobalStats();
     }],
     ["project analytics", ["get_project_stats_summary"], () => loadProjectAnalytics(get, B, B1)],
-    ["recent edits", ["get_recent_edits"], () => loadRecentEditsScreen(get, B).catch(() => undefined)],
+    ["recent edits", ["get_recent_edits"], () => loadRecentEditsScreen(get).catch(() => undefined)],
     ["the board", ["get_git_log", "load_provider_messages"], () => reloadBoard(get)],
     ["subagents", ["get_session_subagents"], () => state().loadSubagents(B1.file_path, [])],
     ["the cross-session search", ["search_messages"], () => state().searchMessages("x")],

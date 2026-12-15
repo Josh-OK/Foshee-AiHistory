@@ -305,6 +305,8 @@ export interface MessageNode {
  * page by `next_offset`/`has_more`, never by `messages.length`.
  */
 export interface MessagePage {
+  /** A single Claude transcript can attest to an unchanged earlier prefix. */
+  revision?: { id: string; appended_to?: string };
   messages: ClaudeMessage[];
   total_count: number;
   has_more: boolean;
@@ -321,6 +323,11 @@ export interface MessagePage {
  * same space.
  */
 export interface PaginationState {
+  /** Present while all pages are from the same indexed transcript. */
+  revisionId?: string;
+  /** Newer rows outside the window after a deep jump. Absent at the live tail. */
+  newerOffset?: number;
+  /** Exclusive end of the loaded range, including any unloaded newer rows. */
   currentOffset: number;
   pageSize: number;
   totalCount: number;

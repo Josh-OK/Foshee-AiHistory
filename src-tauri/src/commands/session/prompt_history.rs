@@ -25,16 +25,17 @@
 //! every reader resolves it here ([`VirtualPath::parse`]) and reads
 //! `history.jsonl` of the root it names.
 
-use crate::commands::stats::session_files;
+use super::index_cache::IndexCache;
+use crate::commands::stats::session_files::{self, FileVersion};
 use crate::models::{ClaudeMessage, ClaudeSession, MessagePage, SessionTokenStats};
 use chrono::{DateTime, SecondsFormat};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `storage_type` of a prompt-history session; the frontend keys its
@@ -160,22 +161,84 @@ fn is_paste_hash(hash: &str) -> bool {
     !hash.is_empty() && hash.len() <= 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// The prompts `<base>/history.jsonl` records, oldest first. A missing or
-/// unreadable log is no prompts; a malformed line is skipped.
-fn read_prompts(base: &Path) -> Vec<Prompt> {
-    let Ok(root) = base.canonicalize() else {
-        return Vec::new();
-    };
-    let Ok((file, _)) = session_files::open_session_file(&base.join(HISTORY_FILE), &root) else {
-        return Vec::new();
-    };
-    let mut prompts: Vec<Prompt> = BufReader::new(file)
-        .split(b'\n')
-        .map_while(Result::ok)
-        .filter_map(|line| parse_prompt(&line))
-        .collect();
-    // The log is appended in order; a stable sort keeps it so when two
-    // prompts share a millisecond.
+// Keep line locations grouped by session, never the prompt or paste text.
+// A transcript can be moved, deleted or restored independently of history.jsonl,
+// so intersect this index with a fresh set of transcript names on every read.
+type PromptRanges = HashMap<Option<String>, Vec<(u64, usize)>>;
+type PromptCache = IndexCache<FileVersion, Arc<PromptRanges>>;
+static PROMPT_INDEX: LazyLock<Mutex<PromptCache>> =
+    LazyLock::new(|| Mutex::new(IndexCache::new(8, 8 * 1024 * 1024)));
+
+fn read_prompts(file: fs::File, meta: &fs::Metadata, transcripts: &HashSet<String>) -> Vec<Prompt> {
+    let version = FileVersion::opened(&file, meta);
+    let cached = version.and_then(|key| PROMPT_INDEX.lock().ok()?.get(&key).cloned());
+    let mut reader = BufReader::new(file);
+    let mut prompts = Vec::new();
+    let mut line = Vec::new();
+    let mut position = 0;
+    if let Some(groups) = cached {
+        let mut ranges: Vec<_> = groups
+            .iter()
+            .filter(|(session, _)| session.as_ref().is_none_or(|id| !transcripts.contains(id)))
+            .flat_map(|(_, ranges)| ranges.iter().copied())
+            .collect();
+        // Restore file order before the stable timestamp sort (ties and
+        // legacy entries from different projects can share a millisecond).
+        ranges.sort_unstable();
+        for (start, len) in ranges {
+            if start != position && reader.seek(std::io::SeekFrom::Start(start)).is_err() {
+                break;
+            }
+            line.resize(len, 0);
+            if reader.read_exact(&mut line).is_err() {
+                break;
+            }
+            if let Some(prompt) = parse_prompt(&line) {
+                prompts.push(prompt);
+            }
+            position = start + len as u64;
+        }
+    } else {
+        let mut groups = PromptRanges::new();
+        loop {
+            line.clear();
+            let Ok(len) = reader.read_until(b'\n', &mut line) else {
+                break;
+            };
+            if len == 0 {
+                break;
+            }
+            if let Some(prompt) = parse_prompt(&line) {
+                groups
+                    .entry(prompt.session_id.clone())
+                    .or_default()
+                    .push((position, len));
+                if prompt
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|id| !transcripts.contains(id))
+                {
+                    prompts.push(prompt);
+                }
+            }
+            position += len as u64;
+        }
+        if let Some(key) = version
+            .filter(|v| v.len == position && FileVersion::current(reader.get_ref()) == Some(*v))
+        {
+            let bytes = groups.capacity() * size_of::<(Option<String>, Vec<(u64, usize)>)>()
+                + groups
+                    .iter()
+                    .map(|(id, ranges)| {
+                        id.as_ref().map_or(0, String::capacity)
+                            + ranges.capacity() * size_of::<(u64, usize)>()
+                    })
+                    .sum::<usize>();
+            if let Ok(mut cache) = PROMPT_INDEX.lock() {
+                cache.put(key, Arc::new(groups), bytes);
+            }
+        }
+    }
     prompts.sort_by_key(|prompt| prompt.timestamp_ms);
     prompts
 }
@@ -423,8 +486,13 @@ pub(crate) fn load(base: &Path) -> PromptHistory {
         base: base.to_path_buf(),
         projects: BTreeMap::new(),
     };
-    let prompts = read_prompts(base);
-    if prompts.is_empty() {
+    let Ok(root) = base.canonicalize() else {
+        return history;
+    };
+    let Ok((file, meta)) = session_files::open_session_file(&base.join(HISTORY_FILE), &root) else {
+        return history;
+    };
+    if meta.len() == 0 {
         return history;
     }
 
@@ -438,14 +506,7 @@ pub(crate) fn load(base: &Path) -> PromptHistory {
     let transcripts = transcript_ids(&project_dirs);
 
     let mut by_dir: BTreeMap<String, (String, Vec<Prompt>)> = BTreeMap::new();
-    for prompt in prompts {
-        if prompt
-            .session_id
-            .as_ref()
-            .is_some_and(|id| transcripts.contains(id))
-        {
-            continue;
-        }
+    for prompt in read_prompts(file, &meta, &transcripts) {
         let dir_name = project_dir_name(&prompt.project, &dir_names);
         let (cwd, project_prompts) = by_dir.entry(dir_name).or_default();
         // Oldest first, so the newest prompt's directory wins.
@@ -721,6 +782,7 @@ pub(crate) fn message_page(path: &str, offset: usize, limit: usize) -> Result<Me
     let messages: Vec<ClaudeMessage> = messages.drain(start..end).collect();
     let next_offset = offset.min(total_count) + messages.len();
     Ok(MessagePage {
+        revision: None,
         messages,
         total_count,
         has_more: start > 0,
@@ -870,6 +932,35 @@ mod tests {
 
         let other = format!("{}-def456", &sanitized[..MAX_SANITIZED_LEN]);
         assert_eq!(project_dir_name(&cwd, &[hashed, other]), sanitized);
+    }
+
+    #[test]
+    fn cached_prompt_locations_follow_transcript_removal_restore_and_history_growth() {
+        let root = Root::new();
+        let project = root.projects().join("-work-app");
+        let path = root.transcript("-work-app", SESSION_A, &[]);
+        root.history(&[entry("first", T0, "/work/app", Some(SESSION_A))]);
+        assert!(project_sessions(&project).is_empty());
+        let key = FileVersion::at(&root.base().join(HISTORY_FILE)).unwrap();
+        assert!(PROMPT_INDEX.lock().unwrap().get(&key).is_some());
+        fs::remove_file(path).unwrap();
+        let session = project_sessions(&project).pop().unwrap();
+        assert_eq!(session.summary.as_deref(), Some("first"));
+        root.history(&[
+            entry("first", T0, "/work/app", Some(SESSION_A)),
+            entry("second", T0, "/work/app", Some(SESSION_A)),
+        ]);
+        assert_eq!(
+            texts(&load_messages(&session.file_path).unwrap()),
+            ["first", "second"]
+        );
+        assert_eq!(
+            texts(&load_messages(&session.file_path).unwrap()),
+            ["first", "second"]
+        );
+        root.transcript("-elsewhere", SESSION_A, &[]);
+        assert!(project_sessions(&project).is_empty());
+        assert!(load_messages(&session.file_path).is_err());
     }
 
     #[test]

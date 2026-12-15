@@ -30,16 +30,19 @@
 //! Sidechain entries (inline subagent runs) are never part of the tree, and a
 //! second root (a compaction boundary, a continuation file) is not a fork.
 
+use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::commands::stats::session_files;
+use crate::commands::stats::session_files::{self, FileVersion};
 use crate::models::ClaudeMessage;
 use crate::utils::find_line_ranges;
 
@@ -457,19 +460,43 @@ fn parse_branch_line(line: &[u8]) -> Option<ScanItem> {
     })
 }
 
+// Most conversations are linear. Remember just that fact, only for a
+// single verified file. A continuation can fork at a predecessor, so a
+// negative result for one file must never suppress nodes in a chain.
+static LINEAR: LazyLock<Mutex<LruCache<FileVersion, ()>>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(4096).expect("nonzero capacity"),
+    ))
+});
+
 #[allow(unsafe_code)] // Required for mmap performance optimization
-fn scan_claude_file(path: &Path) -> Result<Vec<ScanItem>, String> {
+fn scan_claude_file(
+    path: &Path,
+    standalone: bool,
+) -> Result<(Vec<ScanItem>, Option<FileVersion>), String> {
     let file = session_files::open_history_file(path)
         .map_err(|e| format!("Failed to open session file: {e}"))?;
+    let version = if standalone {
+        FileVersion::current(&file)
+    } else {
+        None
+    };
+    if version.is_some_and(|v| LINEAR.lock().is_ok_and(|mut cache| cache.get(&v).is_some())) {
+        return Ok((Vec::new(), None));
+    }
     // SAFETY: We're only reading the file, and the file handle is kept open
     // for the duration of the mmap's lifetime. Session files are append-only.
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to memory-map session file: {e}"))?;
     let ranges = find_line_ranges(&mmap);
-    Ok(ranges
+    let items = ranges
         .par_iter()
         .filter_map(|&(start, end)| parse_branch_line(&mmap[start..end]))
-        .collect())
+        .collect();
+    Ok((
+        items,
+        version.filter(|v| v.len == mmap.len() as u64 && FileVersion::current(&file) == Some(*v)),
+    ))
 }
 
 /// The forks of a Claude Code session, across its continuation files.
@@ -477,9 +504,10 @@ pub fn claude_conversation_branches(session_path: &Path) -> Result<ConversationB
     let chain = super::chain::resolve_session_chain(session_path);
     let mut nodes = Vec::new();
     let mut hint: Option<ResumeHint> = None;
+    let mut cache_key = None;
     for (index, path) in chain.iter().enumerate() {
-        let items = match scan_claude_file(path) {
-            Ok(items) => items,
+        let (items, version) = match scan_claude_file(path, chain.len() == 1) {
+            Ok(scan) => scan,
             Err(error) if index + 1 == chain.len() => return Err(error),
             Err(error) => {
                 log::warn!(
@@ -489,6 +517,7 @@ pub fn claude_conversation_branches(session_path: &Path) -> Result<ConversationB
                 continue;
             }
         };
+        cache_key = version;
         for item in items {
             match item {
                 ScanItem::Entry {
@@ -514,7 +543,13 @@ pub fn claude_conversation_branches(session_path: &Path) -> Result<ConversationB
             }
         }
     }
-    Ok(compute_conversation_branches(nodes, hint))
+    let branches = compute_conversation_branches(nodes, hint);
+    if let Some(version) = cache_key.filter(|_| branches == ConversationBranches::default()) {
+        if let Ok(mut cache) = LINEAR.lock() {
+            cache.put(version, ());
+        }
+    }
+    Ok(branches)
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +582,18 @@ fn message_kind(message: &ClaudeMessage) -> NodeKind {
 /// The forks of a session already parsed into messages, in file order. The
 /// last entry written is where the session is.
 pub fn conversation_branches_from_messages(messages: &[ClaudeMessage]) -> ConversationBranches {
+    // A fork requires at least two children of the same parent. Most Pi
+    // sessions are linear, so avoid building a full graph in that case.
+    let mut parents = HashSet::with_capacity(messages.len());
+    let fork = messages
+        .iter()
+        .filter(|m| !m.is_sidechain.unwrap_or(false))
+        .filter_map(|m| m.parent_uuid.as_deref())
+        .any(|parent| !parents.insert(parent));
+    if !fork {
+        return ConversationBranches::default();
+    }
+    drop(parents);
     compute_conversation_branches(
         messages
             .iter()
@@ -713,6 +760,31 @@ mod tests {
             assistant("a2", "u2", "m2", None),
         ]);
         assert_eq!(branches, ConversationBranches::default());
+    }
+
+    #[test]
+    fn cached_linear_session_still_contributes_to_a_chain_and_detects_new_forks() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let lines = edited();
+        std::fs::write(&path, lines[..4].concat()).unwrap();
+        assert_eq!(
+            claude_conversation_branches(&path).unwrap(),
+            ConversationBranches::default()
+        );
+        assert!(scan_claude_file(&path, true).unwrap().0.is_empty());
+        assert_eq!(scan_claude_file(&path, false).unwrap().0.len(), 4);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(lines[4..].concat().as_bytes())
+            .unwrap();
+        assert_eq!(
+            claude_conversation_branches(&path).unwrap(),
+            analyze(&lines)
+        );
+        assert_eq!(claude_conversation_branches(&path).unwrap().points.len(), 1);
     }
 
     #[test]

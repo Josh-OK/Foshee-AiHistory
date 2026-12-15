@@ -13,7 +13,9 @@
 use super::codex;
 use super::scan_report::ScanReport;
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -57,7 +59,7 @@ pub fn get_base_path() -> Option<String> {
 
 /// The existing `sessions/` and `archived_sessions/` roots under the OI
 /// home; one that may not be looked at is recorded in `report`.
-fn session_dirs(report: &ScanReport) -> Vec<PathBuf> {
+pub(crate) fn session_dirs(report: &ScanReport) -> Vec<PathBuf> {
     let Some(base) = home_dir() else {
         return Vec::new();
     };
@@ -206,6 +208,42 @@ pub(crate) fn load_sessions_reporting(
     Ok(sessions)
 }
 
+pub(crate) fn rollout_path(path: &str) -> Result<PathBuf, String> {
+    validate_under_base(Path::new(path))
+}
+
+/// Open Interpreter and Codex share the rollout filename pattern. Only
+/// probe the header of a changed file after validating the store.
+pub(crate) fn watch_project(path: &Path) -> Option<String> {
+    let base = home_dir()?;
+    let relative = path.strip_prefix(&base).ok()?;
+    if !relative.starts_with("sessions") && !relative.starts_with("archived_sessions") {
+        return None;
+    }
+    let cwd = validate_under_base(path)
+        .and_then(|file| codex::extract_session_cwd(&file))
+        .ok()
+        .flatten();
+    Some(project_path_for(cwd.as_deref().unwrap_or("*")))
+}
+
+pub(crate) fn page(
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<crate::models::MessagePage, String> {
+    let mut page = codex::window::rollout_page(|| rollout_path(path), offset, limit)?;
+    crate::commands::watcher::recent::viewed(path);
+    for msg in &mut page.messages {
+        msg.provider = Some(PROVIDER.to_string());
+    }
+    Ok(page)
+}
+
+pub(crate) fn offset(path: &str, uuid: &str) -> Result<Option<usize>, String> {
+    codex::window::rollout_offset(|| rollout_path(path), uuid)
+}
+
 /// Load all messages from one Open Interpreter rollout file.
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let path = Path::new(session_path);
@@ -223,37 +261,72 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search across all Open Interpreter rollouts.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     if query.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let query_lower = query.to_lowercase();
+    let probe = codex::RolloutQuery::new(&query_lower);
     let mut results = Vec::new();
 
-    for path in rollout_files(&ScanReport::default()) {
-        let Ok(messages) = load_messages(&path.to_string_lossy()) else {
-            continue;
-        };
-        // Same cwd source (and "unknown" fallback) as the scan groups by.
-        let cwd = codex::extract_session_cwd(&path)
+    // Probe a few files in parallel. Decode hits in walk order so a narrow
+    // limit never changes which session wins or requires materializing the
+    // remaining matching files.
+    let candidates = |path: &PathBuf| {
+        if !filters.has_project_filter() && !probe.may_match(path) {
+            return None;
+        }
+        let cwd = codex::extract_session_cwd(path)
             .ok()
             .flatten()
             .unwrap_or_else(|| "unknown".to_string());
-        let project_name = project_name_for(&cwd);
-        let project_path = project_path_for(&cwd);
-        for mut msg in messages {
-            if results.len() >= limit {
-                return Ok(results);
-            }
-            if let Some(content) = &msg.content {
-                if codex::rollout_content_matches(content, &query_lower) {
-                    msg.project_name = Some(project_name.clone());
-                    msg.project_path = Some(project_path.clone());
+        let name = project_name_for(&cwd);
+        let project = project_path_for(&cwd);
+        if !filters.matches_project(Some(&project), Some(&name))
+            || (filters.has_project_filter() && !probe.may_match(path))
+        {
+            return None;
+        }
+        Some((name, project))
+    };
+    for files in rollout_files(&ScanReport::default()).chunks(codex::SEARCH_BATCH) {
+        let batch: Vec<_> = files.par_iter().map(candidates).collect();
+        for (path, candidate) in files.iter().zip(batch) {
+            let Some((name, project)) = candidate else {
+                continue;
+            };
+            let Ok(messages) = load_messages(&path.to_string_lossy()) else {
+                continue;
+            };
+            for mut msg in messages {
+                if filters.matches_message(&msg)
+                    && msg
+                        .content
+                        .as_ref()
+                        .is_some_and(|c| codex::rollout_content_matches(c, &query_lower))
+                {
+                    msg.project_name = Some(name.clone());
+                    msg.project_path = Some(project.clone());
                     results.push(msg);
+                    if results.len() == limit {
+                        return results;
+                    }
                 }
             }
         }
     }
-    Ok(results)
+    results
 }
 
 /// Confine `session_path` to the Open Interpreter session roots and confirm it
@@ -343,10 +416,11 @@ mod tests {
     #[test]
     #[serial]
     fn scan_load_and_retag_via_interpreter_home() {
+        let _home = crate::test_utils::SandboxHome::new();
         let tmp = TempDir::new().unwrap();
         let sessions = tmp.path().join("sessions");
         fs::create_dir_all(&sessions).unwrap();
-        write_rollout(
+        let rollout = write_rollout(
             &sessions,
             "rollout-2026-02-21T10-00-00-uuid1.jsonl",
             "uuid1",
@@ -364,6 +438,13 @@ mod tests {
         let projects = scan_projects().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].provider.as_deref(), Some("openinterpreter"));
+        let event =
+            crate::commands::watcher::to_file_watch_event(&notify_debouncer_mini::DebouncedEvent {
+                path: rollout,
+                kind: notify_debouncer_mini::DebouncedEventKind::Any,
+            })
+            .unwrap();
+        assert_eq!(event.project_path, projects[0].path);
         assert_eq!(projects[0].path, "openinterpreter:///Users/jack/proj");
         assert_eq!(projects[0].actual_path, "/Users/jack/proj");
 
@@ -379,6 +460,11 @@ mod tests {
         assert!(msgs
             .iter()
             .all(|m| m.provider.as_deref() == Some("openinterpreter")));
+        let page = page(&file_path, 0, 1).unwrap();
+        assert_eq!(page.total_count, msgs.len());
+        assert_eq!(json!(page.messages[0]), json!(msgs[msgs.len() - 1]));
+        assert_eq!(offset(&file_path, &page.messages[0].uuid).unwrap(), Some(0));
+        assert!(codex::window::page(&file_path, 0, 1).is_err());
     }
 
     #[test]
@@ -392,6 +478,144 @@ mod tests {
         let outside = TempDir::new().unwrap();
         let stray = write_rollout(outside.path(), "rollout-x.jsonl", "x", "/c", "hi");
         assert!(load_messages(&stray.to_string_lossy()).is_err());
+        assert!(page(&stray.to_string_lossy(), 0, 1).is_err());
+        assert!(offset(&stray.to_string_lossy(), "uuid").is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn search_keeps_discovery_order_and_stops_decoding_at_the_limit() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..25 {
+            write_rollout(
+                &dir,
+                &format!("rollout-{i}.jsonl"),
+                &format!("session-{i}"),
+                "/work",
+                "needle",
+            );
+        }
+        let _guard = HomeGuard::set(tmp.path());
+        let paths = rollout_files(&ScanReport::default());
+        assert_eq!(paths.len(), 25);
+        let first = paths[0].canonicalize().unwrap();
+        let hits = search("needle", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        let root = dir.canonicalize().unwrap();
+        let reads: Vec<_> = codex::FULL_READS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with(&root))
+            .cloned()
+            .collect();
+        assert_eq!(reads, [first]);
+    }
+
+    #[test]
+    #[serial]
+    fn search_keeps_fallback_tool_ids_and_generated_status_fragments() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_rollout(
+            &dir,
+            "rollout-generated.jsonl",
+            "visible",
+            "/work",
+            "something else",
+        );
+        let mut body = fs::read_to_string(&path).unwrap();
+        for row in [
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"example","input":"arg"}}),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"cancelled","turn_id":"42"}}),
+        ] {
+            body.push_str(&row.to_string());
+            body.push('\n');
+        }
+        fs::write(&path, body).unwrap();
+        let _guard = HomeGuard::set(tmp.path());
+        let full = load_messages(path.to_str().unwrap()).unwrap();
+        for q in ["codex-2", "cancelled,"] {
+            let row = full
+                .iter()
+                .find(|m| {
+                    m.content
+                        .as_ref()
+                        .is_some_and(|c| codex::rollout_content_matches(c, q))
+                })
+                .unwrap();
+            let hits = search(q, 10).unwrap();
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].uuid, row.uuid);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn search_skips_non_matches_and_keeps_rendered_content() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_rollout(
+            &dir,
+            "rollout-search.jsonl",
+            "visible",
+            "/work",
+            "\u{212a}orea",
+        )
+        .canonicalize()
+        .unwrap();
+        let mut body = fs::read_to_string(&path).unwrap();
+        for row in [
+            json!({"type":"response_item","payload":{"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":"system marker"}]}}),
+            json!({"type":"response_item","payload":{"type":"local_shell_call","call_id":"one",
+                "action":{"command":["printf","한글"]}}}),
+            json!({"type":"compacted","payload":{}}),
+        ] {
+            body.push_str(&row.to_string());
+            body.push('\n');
+        }
+        fs::write(&path, body).unwrap();
+        let _guard = HomeGuard::set(tmp.path());
+        let mut loaded = load_messages(path.to_str().unwrap()).unwrap();
+        for row in &mut loaded {
+            row.project_name = Some("work".into());
+            row.project_path = Some("openinterpreter:///work".into());
+        }
+        let reads = || {
+            codex::FULL_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| **p == path)
+                .count()
+        };
+        let before = reads();
+        assert!(search("unmatched-query", 100).unwrap().is_empty());
+        assert_eq!(reads(), before);
+        for q in [
+            "korea",
+            "system marker",
+            "printf 한글",
+            "bash",
+            "tool_use",
+            "conversation compacted",
+        ] {
+            let expected: Vec<_> = loaded
+                .iter()
+                .filter(|m| {
+                    m.content
+                        .as_ref()
+                        .is_some_and(|c| codex::rollout_content_matches(c, q))
+                })
+                .collect();
+            assert_eq!(expected.len(), 1, "{q}");
+            assert_eq!(json!(search(q, 100).unwrap()), json!(expected), "{q}");
+        }
     }
 
     #[test]

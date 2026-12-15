@@ -90,7 +90,6 @@ const createMockProject = (
   session_count: 1,
   message_count: 1,
   last_modified: lastModified,
-  git_info: null,
   ...(provider ? { provider } : {}),
 });
 
@@ -168,7 +167,7 @@ const createTestStore = () =>
     setDateFilter: vi.fn(),
     ...createProjectSlice(
       set as Parameters<typeof createProjectSlice>[0],
-      get as Parameters<typeof createProjectSlice>[1],
+      get as unknown as Parameters<typeof createProjectSlice>[1],
       undefined as never,
     ),
   }));
@@ -203,7 +202,9 @@ describe("projectSlice scanProjects", () => {
     expect(store.getState().clearRecentEditsList).toHaveBeenCalled();
   });
 
-  it("publishes each provider as soon as that provider scan completes", async () => {
+  it("shows the first result immediately and streams later results while a provider is slow", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
     const store = createTestStore();
     const claudeProject = createMockProject(
       "claude-only",
@@ -273,6 +274,7 @@ describe("projectSlice scanProjects", () => {
 
     geminiScan.resolve([geminiProject]);
     await flushMicrotasks();
+    vi.advanceTimersToNextFrame();
 
     expect(store.getState().isLoadingProjects).toBe(true);
     expect(store.getState().projects).toEqual([
@@ -289,6 +291,77 @@ describe("projectSlice scanProjects", () => {
       geminiProject,
       codexProject,
     ]);
+  });
+
+  it("merges a burst of scans and commits the final list even without a frame", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const store = createTestStore();
+    const last = createDeferred<ClaudeProject[]>();
+    const prior = createMockProject("old", "pi");
+    store.setState({
+      claudePath: "/root/.claude",
+      activeProviders: ["claude", "codex", "gemini", "pi"],
+      projects: [prior],
+    });
+    const lengths: number[] = [];
+    store.subscribe((state, prev) => {
+      if (state.projects !== prev.projects) lengths.push(state.projects.length);
+    });
+    vi.mocked(api).mockImplementation((command, args) => {
+      if (command === "scan_projects") {
+        return Promise.resolve([createMockProject("c")]);
+      }
+      const provider = (args?.activeProviders as string[])[0];
+      if (provider === "pi") return last.promise;
+      if (provider === "gemini" || provider === "codex") {
+        return Promise.resolve([createMockProject(provider, provider)]);
+      }
+      return Promise.reject(new Error(`Unexpected provider: ${provider}`));
+    });
+
+    const scan = store.getState().scanProjects();
+    await flushMicrotasks();
+    expect(lengths).toEqual([2]);
+    expect(store.getState().projects).toContain(prior);
+    last.resolve([createMockProject("new", "pi")]);
+    await scan;
+    expect(lengths).toEqual([2, 4]);
+    expect(store.getState().projects).not.toContain(prior);
+    expect(store.getState().projectsScanned).toBe(true);
+    vi.advanceTimersToNextFrame();
+    expect(lengths).toEqual([2, 4]);
+  });
+
+  it("ignores a pending frame and a late result from a superseded scan", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const store = createTestStore();
+    const late = createDeferred<ClaudeProject[]>();
+    store.setState({
+      claudePath: "/root/.claude",
+      activeProviders: ["claude", "codex", "pi"],
+    });
+    vi.mocked(api).mockImplementation((command, args) => {
+      if (command === "scan_projects") return Promise.resolve([createMockProject("old")]);
+      if ((args?.activeProviders as string[])[0] === "pi") return late.promise;
+      return Promise.resolve([createMockProject("old-codex", "codex")]);
+    });
+    const old = store.getState().scanProjects();
+    await flushMicrotasks();
+    expect(store.getState().projects).toHaveLength(1);
+
+    store.setState({ activeProviders: ["claude"] });
+    vi.mocked(api).mockResolvedValue([createMockProject("new")]);
+    await store.getState().scanProjects();
+    const fresh = store.getState().projects;
+    expect(fresh.map((project) => project.name)).toEqual(["new"]);
+    vi.advanceTimersToNextFrame();
+    expect(store.getState().projects).toBe(fresh);
+    late.resolve([createMockProject("old-pi", "pi")]);
+    await old;
+    expect(store.getState().projects).toBe(fresh);
+    expect(store.getState().isLoadingProjects).toBe(false);
   });
 
   it("limits the initial scan to Claude before provider discovery is requested", async () => {
@@ -824,9 +897,11 @@ describe("projectSlice scanProjects", () => {
     // list can still ask for the next page at the offset of the OLD list.
     // Appending that page after the reloaded page 1 skips the rows between.
     const project = createMockProject("current", "claude");
-    const [s0, s1, s2, s3, s4] = ["s0", "s1", "s2", "s3", "s4"].map((id) =>
-      createMockSession(id, project)
-    );
+    const s0 = createMockSession("s0", project);
+    const s1 = createMockSession("s1", project);
+    const s2 = createMockSession("s2", project);
+    const s3 = createMockSession("s3", project);
+    const s4 = createMockSession("s4", project);
     const store = createTestStore();
     store.setState({
       selectedProject: project,

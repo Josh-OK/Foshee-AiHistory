@@ -46,6 +46,7 @@
 //! or background command finishes is not shown as a prompt.
 
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{
     build_provider_message, decode_with_filesystem_check, search_json_value_case_insensitive,
@@ -308,15 +309,32 @@ fn parse_transcript(data: &str, session_id: &str, timestamp: &str) -> Vec<Claude
 
 /// Search across all Cursor Agent transcripts.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let Some(base) = get_base_path() else {
-        return Ok(vec![]);
+        return vec![];
     };
-    Ok(search_in(Path::new(&base), query, limit))
+    search_in(Path::new(&base), query, limit, filters)
 }
 
 /// Implementation of [`search`] parameterised by the projects root. Only
 /// what a transcript shows is searched.
-fn search_in(base: &Path, query: &str, limit: usize) -> Vec<ClaudeMessage> {
+fn search_in(
+    base: &Path,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
@@ -331,15 +349,24 @@ fn search_in(base: &Path, query: &str, limit: usize) -> Vec<ClaudeMessage> {
         let (project_name, _) = project_display(&project_dir);
         let project_path = project_path(&project_dir);
 
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         for entry in transcript_files(&transcripts_dir) {
             let path = entry.path();
+            let session_id = file_uuid(path);
+            if !filters.matches_session(&session_id) {
+                continue;
+            }
             let Ok(data) = fs::read_to_string(path) else {
                 continue;
             };
-            let session_id = file_uuid(path);
             let timestamp = file_mtime_rfc3339(path);
 
             for mut msg in parse_transcript(&data, &session_id, &timestamp) {
+                if !filters.matches_message(&msg) {
+                    continue;
+                }
                 let hit = msg.content.as_ref().is_some_and(|content| {
                     search_json_value_case_insensitive(content, &query_lower)
                 });
@@ -624,26 +651,30 @@ fn extract_session_info(
     project_name: &str,
     native_titles: &HashMap<String, String>,
 ) -> Option<ClaudeSession> {
-    let data = fs::read_to_string(file_path).ok()?;
     let uuid = file_uuid(file_path);
     let mtime = file_mtime_rfc3339(file_path);
+    let (message_count, has_tool_use, summary) =
+        super::summary_cache::file(PROVIDER_ID, file_path, || {
+            let data = fs::read_to_string(file_path).ok()?;
 
-    // Count and title what the transcript shows.
-    let messages = parse_transcript(&data, &uuid, &mtime);
-    if messages.is_empty() {
-        return None;
-    }
-    let has_tool_use = messages.iter().any(|m| m.tool_use.is_some());
-    let summary = messages
-        .iter()
-        .filter(|m| m.message_type == "user")
-        .find_map(|m| {
-            m.content
-                .as_ref()?
-                .as_array()?
+            // Count and title what the transcript shows.
+            let messages = parse_transcript(&data, &uuid, &mtime);
+            if messages.is_empty() {
+                return None;
+            }
+            let has_tool_use = messages.iter().any(|m| m.tool_use.is_some());
+            let summary = messages
                 .iter()
-                .find_map(|block| block.get("text")?.as_str().map(summarize))
-        });
+                .filter(|m| m.message_type == "user")
+                .find_map(|m| {
+                    m.content
+                        .as_ref()?
+                        .as_array()?
+                        .iter()
+                        .find_map(|block| block.get("text")?.as_str().map(summarize))
+                });
+            Some((messages.len(), has_tool_use, summary))
+        })?;
     let native_title = native_titles.get(&uuid);
 
     Some(ClaudeSession {
@@ -651,7 +682,7 @@ fn extract_session_info(
         actual_session_id: uuid.clone(),
         file_path: file_path.to_string_lossy().to_string(),
         project_name: project_name.to_string(),
-        message_count: messages.len(),
+        message_count,
         first_message_time: mtime.clone(),
         last_message_time: mtime.clone(),
         last_modified: mtime,
@@ -768,7 +799,7 @@ fn is_symlink(path: &Path) -> bool {
 }
 
 /// Confine `path` to the `~/.cursor/projects` root.
-fn validate_under_base(path: &Path) -> Result<(), String> {
+pub(super) fn validate_under_base(path: &Path) -> Result<(), String> {
     let base = get_base_path().ok_or("Cursor projects path not found")?;
     let canon_base = Path::new(&base)
         .canonicalize()
@@ -856,7 +887,12 @@ mod tests {
         }
 
         let projects = scan_projects_in(&projects_root).unwrap();
-        let results = search_in(&projects_root, "zmagictoken", 10);
+        let results = search_in(
+            &projects_root,
+            "zmagictoken",
+            10,
+            &SearchFilters::unrestricted(),
+        );
         assert_eq!(results.len(), 2);
         for client in ["client-a", "client-b"] {
             let project = projects
@@ -1225,12 +1261,12 @@ mod tests {
             Some("Read the config and fix it")
         );
 
-        let hits = search_in(base, "npm test", 10);
+        let hits = search_in(base, "npm test", 10, &SearchFilters::unrestricted());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].uuid, "uuid-1-1");
         // A notice is not a hit, and a wrapper tag is not searched.
-        assert!(search_in(base, "subagent result", 10).is_empty());
-        assert!(search_in(base, "user_query", 10).is_empty());
+        assert!(search_in(base, "subagent result", 10, &SearchFilters::unrestricted()).is_empty());
+        assert!(search_in(base, "user_query", 10, &SearchFilters::unrestricted()).is_empty());
     }
 
     #[test]

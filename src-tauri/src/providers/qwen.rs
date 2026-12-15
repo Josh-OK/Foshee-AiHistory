@@ -30,6 +30,7 @@
 //! typed by the user and are dropped, except `<task-notification>` text which
 //! the viewer already renders as an agent update.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -149,10 +150,9 @@ pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeP
     let mut by_cwd: HashMap<String, Agg> = HashMap::new();
 
     for file in session_files(&base, report) {
-        let Some(data) = report.read_to_string(&file) else {
-            continue;
-        };
-        let Some(meta) = session_meta(&data) else {
+        let Some(meta) = super::summary_cache::file(PROVIDER, &file, || {
+            session_meta(&report.read_to_string(&file)?)
+        }) else {
             continue;
         };
         if meta.message_count == 0 {
@@ -217,10 +217,9 @@ pub(crate) fn load_sessions_reporting(
     let mut sessions = Vec::new();
 
     for file in session_files(&base, report) {
-        let Some(data) = report.read_to_string(&file) else {
-            continue;
-        };
-        let Some(meta) = session_meta(&data) else {
+        let Some(meta) = super::summary_cache::file(PROVIDER, &file, || {
+            session_meta(&report.read_to_string(&file)?)
+        }) else {
             continue;
         };
         if meta.message_count == 0 {
@@ -276,8 +275,20 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search across all Qwen sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let Some(base) = projects_dir() else {
-        return Ok(vec![]);
+        return vec![];
     };
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
@@ -291,9 +302,15 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
             .unwrap_or_else(|| "unknown".to_string());
         let project_name = project_name_for(&cwd);
         let project_path = project_path_for(&cwd);
-        for mut msg in parse_messages(&data) {
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
+        for mut msg in message_rows(&data) {
             if results.len() >= limit {
-                return Ok(results);
+                return results;
+            }
+            if !filters.matches_message(&msg) {
+                continue;
             }
             let matched = msg
                 .content
@@ -307,13 +324,14 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
             }
         }
     }
-    Ok(results)
+    results
 }
 
 // ============================================================================
 // Pure parsing (unit-testable)
 // ============================================================================
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SessionMeta {
     session_id: String,
     cwd: Option<String>,
@@ -327,7 +345,7 @@ struct SessionMeta {
 }
 
 /// A title the producer persisted for a session.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct NativeTitle {
     text: String,
     /// `true` for a name the user chose (`/rename`), `false` for a generated one.
@@ -512,20 +530,17 @@ fn session_meta(data: &str) -> Option<SessionMeta> {
 
 /// Parse a chat JSONL into messages.
 fn parse_messages(data: &str) -> Vec<ClaudeMessage> {
-    let mut messages = Vec::new();
-    for line in data.lines() {
+    message_rows(data).collect()
+}
+
+fn message_rows(data: &str) -> impl Iterator<Item = ClaudeMessage> + '_ {
+    data.lines().filter_map(|line| {
         let line = line.trim();
         if line.is_empty() {
-            continue;
+            return None;
         }
-        let Ok(rec) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if let Some(msg) = convert_record(&rec) {
-            messages.push(msg);
-        }
-    }
-    messages
+        convert_record(&serde_json::from_str::<Value>(line).ok()?)
+    })
 }
 
 fn convert_record(rec: &Value) -> Option<ClaudeMessage> {
@@ -729,7 +744,7 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn validate_under_base(path: &Path) -> Result<(), String> {
+pub(super) fn validate_under_base(path: &Path) -> Result<(), String> {
     let base = projects_dir().ok_or("Qwen projects path not found")?;
     let canon_base = base
         .canonicalize()

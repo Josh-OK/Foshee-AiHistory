@@ -1,3 +1,5 @@
+pub(crate) mod window;
+
 use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, MessagePage};
 use crate::providers::{
@@ -49,30 +51,50 @@ fn select_wsl_search_providers(
         .collect()
 }
 
-fn compare_global_search_results(
-    a: &ClaudeMessage,
-    b: &ClaudeMessage,
-    query_lower: &str,
-) -> Ordering {
-    search_result_priority(a, query_lower)
-        .cmp(&search_result_priority(b, query_lower))
-        .then_with(|| {
-            match (
-                parse_rfc3339_utc(&a.timestamp),
-                parse_rfc3339_utc(&b.timestamp),
-            ) {
-                (Some(a_ts), Some(b_ts)) => b_ts.cmp(&a_ts),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => b.timestamp.cmp(&a.timestamp),
-            }
-        })
+/// Derive each priority and instant once. Equal instants retain provider
+/// and file order even when the original offsets differ. Only two invalid
+/// timestamps use the descending raw-string tie-breaker.
+fn rank_global_results(messages: &mut [ClaudeMessage], query_lower: &str) {
+    use std::cmp::Reverse;
+    messages.sort_by_cached_key(|message| {
+        let when = parse_rfc3339_utc(&message.timestamp);
+        (
+            search_result_priority(message, query_lower),
+            Reverse(when),
+            Reverse(when.is_none().then(|| message.timestamp.clone())),
+        )
+    });
 }
 
 /// Detect all available providers
 #[tauri::command]
 pub async fn detect_providers() -> Result<Vec<providers::ProviderInfo>, String> {
     Ok(providers::detect_providers())
+}
+
+// Desktop windows submit one request per provider. Share the limit across
+// requests so a burst of large exports and database reads cannot each get a
+// separate pool. Leave the async runtime free while a slot is pending.
+static PROJECT_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+const SCAN_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
+// Only smooth the initial burst. If all slots are waiting on busy databases,
+// let the other providers through after one shared deadline, never one
+// busy_timeout per batch (#434). The limit applies to discovery only.
+async fn scan_permit(
+    slots: &tokio::sync::Semaphore,
+    deadline: tokio::time::Instant,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    if let Ok(permit) = slots.try_acquire() {
+        return Some(permit);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, slots.acquire())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Scan projects from all (or selected) providers
@@ -171,15 +193,8 @@ pub async fn scan_all_projects(
         }
     }
 
-    // Synchronous, self-contained provider scanners — all share the signature
-    // `fn() -> Result<Vec<ClaudeProject>, String>` and read independent data
-    // sources. They previously ran sequentially, which made startup scale with
-    // the (now ~25) provider count: several open SQLite databases with a 5s
-    // busy_timeout, so a single locked DB (its tool running concurrently) stalled
-    // the whole scan, and multiple locked DBs stacked into tens of seconds (#434).
-    // Running them concurrently on the blocking pool turns that worst case from a
-    // sum into a single overlapped wait. The `("name", fn)` label here is the
-    // provider id matched against `providers_to_scan`, not the display name.
+    // Each provider reads an independent store. Keep slow SQLite waits
+    // concurrent, and collect results in the order of the provider list.
     type SyncScanner = fn() -> Result<Vec<ClaudeProject>, String>;
     let sync_scanners: &[(&str, SyncScanner)] = &[
         ("codex", providers::codex::scan_projects),
@@ -218,34 +233,33 @@ pub async fn scan_all_projects(
         ("claude-ai", providers::claude_ai::scan_projects),
     ];
 
-    // Spawn every enabled scanner up front so they run concurrently on the
-    // blocking pool; awaiting the handles afterwards collects them in spawn
-    // order without serializing the work.
-    let scan_handles: Vec<_> = sync_scanners
-        .iter()
-        .filter(|(name, _)| providers_to_scan.iter().any(|p| p == name))
-        .map(|(name, scan)| {
-            let name = *name;
-            let scan = *scan;
-            tauri::async_runtime::spawn_blocking(move || {
-                let projects = scan().map(|projects| {
-                    let store = match name {
-                        "opencode" => providers::opencode::get_base_path()
-                            .map(|base| (base, OPENCODE_DB_FILE.to_string())),
-                        "kilo" => providers::kilo::get_base_path()
-                            .map(|base| (base, providers::kilo::db_file())),
-                        _ => None,
-                    };
-                    if let Some((base, db)) = store {
-                        sidebar::group_projects(&base, &db, projects)
-                    } else {
-                        projects.into_iter().map(ListedProject::from).collect()
-                    }
-                });
-                (name, projects)
-            })
-        })
-        .collect();
+    let deadline = tokio::time::Instant::now() + SCAN_QUEUE_BUDGET;
+    let mut scan_handles = Vec::new();
+    for &(name, scan) in sync_scanners {
+        if !providers_to_scan.iter().any(|p| p == name) {
+            continue;
+        }
+        let permit = scan_permit(&PROJECT_SCANS, deadline).await;
+        scan_handles.push(tauri::async_runtime::spawn_blocking(move || {
+            // The blocking job owns the slot even if the caller goes away.
+            let _permit = permit;
+            let projects = scan().map(|projects| {
+                let store = match name {
+                    "opencode" => providers::opencode::get_base_path()
+                        .map(|base| (base, OPENCODE_DB_FILE.to_string())),
+                    "kilo" => providers::kilo::get_base_path()
+                        .map(|base| (base, providers::kilo::db_file())),
+                    _ => None,
+                };
+                if let Some((base, db)) = store {
+                    sidebar::group_projects(&base, &db, projects)
+                } else {
+                    projects.into_iter().map(ListedProject::from).collect()
+                }
+            });
+            (name, projects)
+        }));
+    }
 
     for handle in scan_handles {
         match handle.await {
@@ -329,8 +343,30 @@ pub async fn scan_all_projects(
     Ok(all_projects)
 }
 
+/// Optional ID projection for palette results. Keep the public Rust reader
+/// and the existing wire command available to clients without a filter.
+#[tauri::command(rename = "load_provider_sessions")]
+pub async fn load_matching_provider_sessions(
+    provider: String,
+    project_path: String,
+    exclude_sidechain: Option<bool>,
+    session_ids: Option<Vec<String>>,
+) -> Result<Vec<ListedSession>, String> {
+    let Some(ids) = session_ids else {
+        return load_provider_sessions(provider, project_path, exclude_sidechain).await;
+    };
+    // IDs are opaque comparisons, never paths. Use the normal provider
+    // reader so its path validation, filters and parent metadata all apply.
+    let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sessions = load_provider_sessions(provider, project_path, exclude_sidechain).await?;
+    sessions.retain(|s| ids.contains(&s.session_id) || ids.contains(&s.actual_session_id));
+    Ok(sessions)
+}
+
 /// Load sessions for a specific provider's project
-#[tauri::command]
 pub async fn load_provider_sessions(
     provider: String,
     project_path: String,
@@ -359,18 +395,18 @@ async fn load_plain_provider_sessions(
 ) -> Result<Vec<ClaudeSession>, String> {
     let exclude = exclude_sidechain.unwrap_or(false);
 
-    match provider.as_str() {
-        "claude" => {
-            let mut sessions =
-                crate::commands::session::load_project_sessions(project_path, Some(exclude))
-                    .await?;
-            for s in &mut sessions {
-                if s.provider.is_none() {
-                    s.provider = Some("claude".to_string());
-                }
+    if provider == "claude" {
+        let mut sessions =
+            crate::commands::session::load_project_sessions(project_path, Some(exclude)).await?;
+        for s in &mut sessions {
+            if s.provider.is_none() {
+                s.provider = Some("claude".to_string());
             }
-            Ok(sessions)
         }
+        return Ok(sessions);
+    }
+
+    tauri::async_runtime::spawn_blocking(move || match provider.as_str() {
         "codex" => providers::codex::load_sessions(&project_path, exclude),
         "continue" => providers::continue_dev::load_sessions(&project_path, exclude),
         "pearai" => providers::pearai::load_sessions(&project_path, exclude),
@@ -404,7 +440,9 @@ async fn load_plain_provider_sessions(
         "vibe" => providers::vibe::load_sessions(&project_path, exclude),
         "claude-ai" => providers::claude_ai::load_sessions(&project_path, exclude),
         _ => Err(format!("Unknown provider: {provider}")),
-    }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 fn sort_sessions_by_recency(sessions: &mut [ClaudeSession]) {
@@ -424,8 +462,8 @@ fn sort_sessions_by_recency(sessions: &mut [ClaudeSession]) {
 /// Load a page of sessions for a provider's project.
 ///
 /// Claude uses a cache-aware fast path that avoids parsing every JSONL file.
-/// Other providers keep their existing loaders and only paginate the result for
-/// now, preserving behavior while giving the frontend one API shape.
+/// Other providers enumerate their stores on a blocking thread. Providers
+/// with stable sources can reuse individual summaries between scans.
 #[tauri::command]
 pub async fn load_provider_sessions_page(
     provider: String,
@@ -545,7 +583,7 @@ pub async fn load_provider_session_by_path(
 
 /// Default / maximum page size for `load_provider_messages_paginated`.
 const DEFAULT_MESSAGE_PAGE_SIZE: usize = 200;
-const MAX_MESSAGE_PAGE_LIMIT: usize = 500;
+pub(crate) const MAX_MESSAGE_PAGE_LIMIT: usize = 500;
 
 /// Load raw (pre-merge) messages for a non-Claude provider.
 /// Single source of truth for the provider dispatch — used by both the full
@@ -599,42 +637,21 @@ pub async fn load_provider_messages(
     provider: String,
     session_path: String,
 ) -> Result<Vec<ClaudeMessage>, String> {
-    let messages = if provider == "claude" {
+    if provider == "claude" {
         let mut messages = crate::commands::session::load_session_messages(session_path).await?;
         for m in &mut messages {
             if m.provider.is_none() {
                 m.provider = Some("claude".to_string());
             }
         }
-        messages
-    } else {
-        load_non_claude_messages(&provider, &session_path)?
-    };
-
-    Ok(merge_tool_execution_messages(messages))
-}
-
-/// Chat-style slice over an already-materialized, chronologically ordered
-/// message list: `offset` counts messages already loaded from the NEWEST end,
-/// so offset 0 returns the newest `limit` messages and increasing offsets walk
-/// toward the beginning of the session.
-fn paginate_messages_chat_style(
-    mut messages: Vec<ClaudeMessage>,
-    offset: usize,
-    limit: usize,
-) -> MessagePage {
-    let total_count = messages.len();
-    let remaining = total_count.saturating_sub(offset);
-    let to_load = limit.min(remaining);
-    let start = remaining - to_load;
-    let page: Vec<ClaudeMessage> = messages.drain(start..remaining).collect();
-
-    MessagePage {
-        messages: page,
-        total_count,
-        has_more: start > 0,
-        next_offset: offset + to_load,
+        return Ok(merge_tool_execution_messages(messages));
     }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        load_non_claude_messages(&provider, &session_path).map(merge_tool_execution_messages)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 /// Paginated variant of `load_provider_messages` (chat-style: offset 0 = newest).
@@ -645,8 +662,9 @@ fn paginate_messages_chat_style(
 ///   the returned window. A `tool_result` whose matching `tool_use` lives in an
 ///   older, unloaded page stays unmerged and renders via the standalone
 ///   `tool_result` renderers — a boundary-only artifact.
-/// - Other providers materialize the full session server-side (as they always
-///   have), merge, then slice — bounding the IPC payload and frontend memory.
+/// - Codex and Open Interpreter index merged display rows and replay the selected records.
+/// - Other providers share versioned, merged rows across page, offset and
+///   find requests when the sources are stable and the rows fit in memory.
 #[tauri::command]
 pub async fn load_provider_messages_paginated(
     provider: String,
@@ -677,12 +695,26 @@ pub async fn load_provider_messages_paginated(
         return Ok(page);
     }
 
-    let messages = load_non_claude_messages(&provider, &session_path)?;
-    let mut merged = merge_tool_execution_messages(messages);
-    if exclude_sidechain.unwrap_or(false) {
-        merged.retain(|m| !m.is_sidechain.unwrap_or(false));
-    }
-    Ok(paginate_messages_chat_style(merged, offset, limit))
+    tauri::async_runtime::spawn_blocking(move || {
+        if provider == "codex" {
+            return providers::codex::window::page(&session_path, offset, limit);
+        }
+        if provider == "openinterpreter" {
+            return providers::openinterpreter::page(&session_path, offset, limit);
+        }
+        let exclude = exclude_sidechain.unwrap_or(false);
+        let page = window::read(
+            &provider,
+            &session_path,
+            limit,
+            |rows| window::page(rows.messages, offset, limit, exclude),
+            |packed, _| packed.page(offset, limit, exclude),
+        )?;
+        crate::commands::watcher::recent::viewed(&session_path);
+        Ok(page)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 /// Find how far from the NEWEST visible message a uuid sits (0 = newest).
@@ -700,20 +732,32 @@ pub async fn get_provider_message_offset(
     message_uuid: String,
     exclude_sidechain: Option<bool>,
 ) -> Result<Option<usize>, String> {
-    if provider == "claude" {
-        return crate::commands::session::get_session_message_offset(
-            session_path,
-            message_uuid,
-            exclude_sidechain,
-        );
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if provider == "claude" {
+            return crate::commands::session::get_session_message_offset(
+                session_path,
+                message_uuid,
+                exclude_sidechain,
+            );
+        }
 
-    let messages = load_non_claude_messages(&provider, &session_path)?;
-    let mut merged = merge_tool_execution_messages(messages);
-    if exclude_sidechain.unwrap_or(false) {
-        merged.retain(|m| !m.is_sidechain.unwrap_or(false));
-    }
-    Ok(merged.iter().rev().position(|m| m.uuid == message_uuid))
+        if provider == "codex" {
+            return providers::codex::window::offset(&session_path, &message_uuid);
+        }
+        if provider == "openinterpreter" {
+            return providers::openinterpreter::offset(&session_path, &message_uuid);
+        }
+        let exclude = exclude_sidechain.unwrap_or(false);
+        window::read(
+            &provider,
+            &session_path,
+            0,
+            |rows| window::offset(&rows.messages, &message_uuid, exclude),
+            |packed, _| Some(packed.offset(&message_uuid, exclude)),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 /// Providers whose entries link to their predecessor, so a session can fork:
@@ -741,208 +785,201 @@ pub async fn get_conversation_branches(
                 &session_path,
             ));
         }
-        let messages = load_non_claude_messages(&provider, &session_path)?;
-        Ok(crate::commands::session::conversation_branches_from_messages(&messages))
+        window::read(
+            &provider,
+            &session_path,
+            0,
+            |rows| rows.branches.as_deref().cloned().unwrap_or_default(),
+            |_, branches| branches.as_deref().cloned(),
+        )
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
-type CappedSearch = fn(&str, usize) -> Result<Vec<ClaudeMessage>, String>;
-type ScopedSearch = fn(&str, usize, &SearchFilters<'_>) -> Vec<ClaudeMessage>;
-
-/// How a provider's message search takes the request's filters.
+/// Both variants apply the scope before capping. Some providers report
+/// store errors, while others tolerate unreadable entries individually.
 enum SearchAdapter {
-    /// Filters before its cap.
-    Scoped(ScopedSearch),
-    /// Caps its hits without seeing the filters; see [`extend_in_scope`].
-    Capped(CappedSearch),
+    Direct(fn(&str, usize, &SearchFilters<'_>) -> Vec<ClaudeMessage>),
+    Fallible(fn(&str, usize, &SearchFilters<'_>) -> Result<Vec<ClaudeMessage>, String>),
 }
+
+type Adapter = (&'static str, &'static str, SearchAdapter);
 
 /// Search adapters other than Claude and Codex, in the order they are
 /// searched: provider id, name for logs, adapter.
-const SEARCH_ADAPTERS: [(&str, &str, SearchAdapter); 33] = [
+const SEARCH_ADAPTERS: [Adapter; 33] = [
     (
         "continue",
         "Continue",
-        SearchAdapter::Capped(providers::continue_dev::search),
+        SearchAdapter::Fallible(providers::continue_dev::search_with_filters),
     ),
     (
         "pearai",
         "PearAI",
-        SearchAdapter::Capped(providers::pearai::search),
+        SearchAdapter::Fallible(providers::pearai::search_with_filters),
     ),
     (
         "gemini",
         "Gemini",
-        SearchAdapter::Capped(providers::gemini::search),
+        SearchAdapter::Fallible(providers::gemini::search_with_filters),
     ),
     (
         "goose",
         "Goose",
-        SearchAdapter::Capped(providers::goose::search),
+        SearchAdapter::Fallible(providers::goose::search_with_filters),
     ),
     (
         "grok",
         "Grok",
-        SearchAdapter::Capped(providers::grok::search),
+        SearchAdapter::Fallible(providers::grok::search_with_filters),
     ),
     (
         "kimi",
         "Kimi",
-        SearchAdapter::Capped(providers::kimi::search),
+        SearchAdapter::Fallible(providers::kimi::search_with_filters),
     ),
     (
         "vibe",
         "Vibe",
-        SearchAdapter::Capped(providers::vibe::search),
+        SearchAdapter::Fallible(providers::vibe::search_with_filters),
     ),
     (
         "forgecode",
         "ForgeCode",
-        SearchAdapter::Capped(providers::forgecode::search),
+        SearchAdapter::Fallible(providers::forgecode::search_with_filters),
     ),
     (
         "kilo",
         "Kilo",
-        SearchAdapter::Capped(providers::kilo::search),
+        SearchAdapter::Fallible(providers::kilo::search_with_filters),
     ),
     (
         "opencode",
         "OpenCode",
-        SearchAdapter::Capped(providers::opencode::search),
+        SearchAdapter::Fallible(providers::opencode::search_with_filters),
     ),
     (
         "openinterpreter",
         "Open Interpreter",
-        SearchAdapter::Capped(providers::openinterpreter::search),
+        SearchAdapter::Direct(providers::openinterpreter::search_with_filters),
     ),
-    ("pi", "Pi", SearchAdapter::Capped(providers::pi::search)),
+    (
+        "pi",
+        "Pi",
+        SearchAdapter::Direct(providers::pi::search_with_filters),
+    ),
     (
         "ompi",
         "oh-my-pi",
-        SearchAdapter::Capped(providers::ompi::search),
+        SearchAdapter::Direct(providers::ompi::search_with_filters),
     ),
     (
         "hermes",
         "Hermes Agent",
-        SearchAdapter::Capped(providers::hermes::search),
+        SearchAdapter::Direct(providers::hermes::search_with_filters),
     ),
     (
         "zcode",
         "Z Code",
-        SearchAdapter::Capped(providers::zcode::search),
+        SearchAdapter::Fallible(providers::zcode::search_with_filters),
     ),
     (
         "qoder",
         "Qoder",
-        SearchAdapter::Capped(providers::qoder::search),
+        SearchAdapter::Direct(providers::qoder::search_with_filters),
     ),
     (
         "qwen",
         "Qwen",
-        SearchAdapter::Capped(providers::qwen::search),
+        SearchAdapter::Direct(providers::qwen::search_with_filters),
     ),
     (
         "cline",
         "Cline",
-        SearchAdapter::Scoped(providers::cline::search_with_filters),
+        SearchAdapter::Direct(providers::cline::search_with_filters),
     ),
     (
         "crush",
         "Crush",
-        SearchAdapter::Scoped(providers::crush::search_with_filters),
+        SearchAdapter::Direct(providers::crush::search_with_filters),
     ),
     (
         "cursor",
         "Cursor",
-        SearchAdapter::Capped(providers::cursor::search),
+        SearchAdapter::Fallible(providers::cursor::search_with_filters),
     ),
     (
         "cursor-agent",
         "Cursor Agent",
-        SearchAdapter::Capped(providers::cursor_agent::search),
+        SearchAdapter::Direct(providers::cursor_agent::search_with_filters),
     ),
     (
         "cursor-acp",
         "Cursor ACP",
-        SearchAdapter::Capped(providers::cursor_acp::search),
+        SearchAdapter::Direct(providers::cursor_acp::search_with_filters),
     ),
     (
         "aider",
         "Aider",
-        SearchAdapter::Scoped(providers::aider::search_with_filters),
+        SearchAdapter::Direct(providers::aider::search_with_filters),
     ),
     (
         "amazonq",
         "Amazon Q",
-        SearchAdapter::Capped(providers::amazon_q::search),
+        SearchAdapter::Fallible(providers::amazon_q::search_with_filters),
     ),
     (
         "antigravity",
         "Antigravity",
-        SearchAdapter::Capped(providers::antigravity::search),
+        SearchAdapter::Fallible(providers::antigravity::search_with_filters),
     ),
     (
         "codebuddy",
         "CodeBuddy",
-        SearchAdapter::Capped(providers::codebuddy::search),
+        SearchAdapter::Fallible(providers::codebuddy::search_with_filters),
     ),
     (
         "kiro",
         "Kiro",
-        SearchAdapter::Capped(providers::kiro::search),
+        SearchAdapter::Fallible(providers::kiro::search_with_filters),
     ),
-    ("llm", "llm", SearchAdapter::Capped(providers::llm::search)),
-    ("zed", "Zed", SearchAdapter::Capped(providers::zed::search)),
+    (
+        "llm",
+        "llm",
+        SearchAdapter::Fallible(providers::llm::search_with_filters),
+    ),
+    (
+        "zed",
+        "Zed",
+        SearchAdapter::Fallible(providers::zed::search_with_filters),
+    ),
     (
         "openhands",
         "OpenHands",
-        SearchAdapter::Capped(providers::openhands::search),
+        SearchAdapter::Direct(providers::openhands::search_with_filters),
     ),
     (
         "trae",
         "Trae",
-        SearchAdapter::Capped(providers::trae::search),
+        SearchAdapter::Direct(providers::trae::search_with_filters),
     ),
     (
         "claude-ai",
         "claude.ai export",
-        SearchAdapter::Capped(providers::claude_ai::search),
+        SearchAdapter::Direct(providers::claude_ai::search_with_filters),
     ),
     // Unified GitHub Copilot search (CLI + Desktop + VS Code Copilot Chat).
     (
         "copilot",
         "Copilot",
-        SearchAdapter::Capped(providers::copilot::search),
+        SearchAdapter::Direct(providers::copilot::search_with_filters),
     ),
 ];
 
-/// Run a search that caps its hits before any filter, keeping only in-scope
-/// hits up to `max_results`. With a filter set, the search is asked for every
-/// hit: capped first, out-of-scope hits would use up the slots and a narrow
-/// search (one project, one session) would miss matches that exist (#806).
-fn extend_in_scope(
-    out: &mut Vec<ClaudeMessage>,
-    filters: &SearchFilters<'_>,
-    max_results: usize,
-    search: impl FnOnce(usize) -> Result<Vec<ClaudeMessage>, String>,
-) -> Result<(), String> {
-    let limit = if filters.is_unrestricted() {
-        max_results
-    } else {
-        usize::MAX
-    };
-    let mut hits = search(limit)?;
-    hits.retain(|message| filters.matches(message));
-    hits.truncate(max_results);
-    out.extend(hits);
-    Ok(())
-}
-
-/// Run the [`SEARCH_ADAPTERS`] of `providers`, in table order. Blocking: the
-/// adapters walk their stores synchronously, a filtered search the whole
-/// store, so callers run it off the async runtime.
+/// The two halves are independent. Cap concurrency to avoid opening
+/// dozens of large histories at once. Reassemble in table order because
+/// equal priority and time preserve that order in the global result.
 fn search_adapters(
     query: &str,
     providers: &[String],
@@ -950,25 +987,34 @@ fn search_adapters(
     max_results: usize,
 ) -> Vec<ClaudeMessage> {
     let filters = SearchFilters::parse(filters);
-    let mut hits = Vec::new();
-    for (id, label, adapter) in &SEARCH_ADAPTERS {
-        if !providers.iter().any(|p| p == id) {
-            continue;
+    let selected: Vec<_> = SEARCH_ADAPTERS
+        .iter()
+        .filter(|(id, _, _)| providers.iter().any(|p| p == id))
+        .collect();
+    let scan = |batch: &[&Adapter]| {
+        let mut hits = Vec::new();
+        for (_, label, search) in batch {
+            let found = match search {
+                SearchAdapter::Direct(read) => read(query, max_results, &filters),
+                SearchAdapter::Fallible(read) => match read(query, max_results, &filters) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        log::warn!("{label} search failed: {e}");
+                        continue;
+                    }
+                },
+            };
+            hits.extend(found);
         }
-        match adapter {
-            SearchAdapter::Scoped(search) => {
-                hits.extend(search(query, max_results, &filters));
-            }
-            SearchAdapter::Capped(search) => {
-                if let Err(e) = extend_in_scope(&mut hits, &filters, max_results, |limit| {
-                    search(query, limit)
-                }) {
-                    log::warn!("{label} search failed: {e}");
-                }
-            }
-        }
+        hits
+    };
+    if selected.len() < 2 {
+        return scan(&selected);
     }
-    hits
+    let (left, right) = selected.split_at(selected.len().div_ceil(2));
+    let (mut first, second) = rayon::join(|| scan(left), || scan(right));
+    first.extend(second);
+    first
 }
 
 /// Search across all (or selected) providers
@@ -989,8 +1035,7 @@ pub async fn search_all_providers(
     let search_filters =
         filters.unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::default()));
     crate::commands::session::validate_search_filters(&search_filters)?;
-    // Nothing can be returned: do not walk any store (a filtered search would
-    // otherwise ask capped adapters for every hit only to drop them all).
+    // Nothing can be returned: do not walk any store.
     if max_results == 0 {
         return Ok(Vec::new());
     }
@@ -1100,24 +1145,26 @@ pub async fn search_all_providers(
         }
     }
 
-    // Codex
-    if providers_to_search.iter().any(|p| p == "codex") {
-        match providers::codex::search(&query, max_results, &search_filters) {
-            Ok(results) => all_results.extend(results),
-            Err(e) => {
-                log::warn!("Codex search failed: {e}");
-            }
-        }
-    }
-
+    // All native synchronous readers, including Codex, stay off the
+    // async runtime's worker threads.
     let adapter_hits = {
-        let (query, providers, filters) = (
-            query.clone(),
-            providers_to_search.clone(),
-            search_filters.clone(),
-        );
+        let include_codex = providers_to_search.iter().any(|p| p == "codex");
+        let (query, filters) = (query.clone(), search_filters.clone());
         tauri::async_runtime::spawn_blocking(move || {
-            search_adapters(&query, &providers, &filters, max_results)
+            let mut hits = Vec::new();
+            if include_codex {
+                match providers::codex::search(&query, max_results, &filters) {
+                    Ok(results) => hits = results,
+                    Err(e) => log::warn!("Codex search failed: {e}"),
+                }
+            }
+            hits.extend(search_adapters(
+                &query,
+                &providers_to_search,
+                &filters,
+                max_results,
+            ));
+            hits
         })
         .await
         .map_err(|e| format!("Task join error: {e}"))?
@@ -1189,7 +1236,7 @@ pub async fn search_all_providers(
     // Prefer the user's matching prompts, then displayable assistant text,
     // while preserving tool-only matches after conversational results.
     let query_lower = query.to_lowercase();
-    all_results.sort_by(|a, b| compare_global_search_results(a, b, &query_lower));
+    rank_global_results(&mut all_results, &query_lower);
     all_results.truncate(max_results);
 
     Ok(all_results)
@@ -1220,27 +1267,26 @@ fn search_wsl_copilot(
     let canonical_index = select_wsl_vscode_base_index(&vscode_bases);
     let canonical_vscode = canonical_index.map(|idx| vscode_bases[idx].0.clone());
     if copilot_base.is_some() || canonical_vscode.is_some() {
-        if let Err(e) = extend_in_scope(out, filters, max_results, |limit| {
-            providers::copilot::search_from_paths(
-                copilot_base.as_deref(),
-                canonical_vscode.as_deref(),
-                query,
-                limit,
-            )
-        }) {
-            log::warn!("WSL Copilot search failed for '{distro}': {e}");
-        }
+        out.extend(providers::copilot::search_from_paths_with_filters(
+            copilot_base.as_deref(),
+            canonical_vscode.as_deref(),
+            query,
+            max_results,
+            filters,
+        ));
     }
 
-    for (idx, (unc_path, editor_label)) in vscode_bases.into_iter().enumerate() {
+    for (idx, (unc_path, _)) in vscode_bases.into_iter().enumerate() {
         if Some(idx) == canonical_index {
             continue;
         }
-        if let Err(e) = extend_in_scope(out, filters, max_results, |limit| {
-            providers::copilot::search_from_paths(None, Some(unc_path.as_path()), query, limit)
-        }) {
-            log::warn!("WSL Copilot ({editor_label}) search failed for '{distro}': {e}");
-        }
+        out.extend(providers::copilot::search_from_paths_with_filters(
+            None,
+            Some(unc_path.as_path()),
+            query,
+            max_results,
+            filters,
+        ));
     }
 }
 
@@ -1367,12 +1413,29 @@ fn select_wsl_vscode_base_index(bases: &[(PathBuf, &'static str)]) -> Option<usi
         .or_else(|| (!bases.is_empty()).then_some(0))
 }
 
-/// Merge adjacent tool execution messages into display-friendly message groups.
+/// Merge tool execution messages into display-friendly message groups.
 fn merge_tool_execution_messages(messages: Vec<ClaudeMessage>) -> Vec<ClaudeMessage> {
+    use crate::models::tool_results::{append_content_block, is_tool_result, ToolOwners};
+    // Both provenance and merging act only on user result blocks. A text
+    // conversation or a window of pending calls can keep its original buffer.
+    let has_results = messages.iter().any(|msg| {
+        msg.message_type == "user"
+            && msg
+                .content
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(is_tool_result))
+    });
+    if !has_results {
+        return messages;
+    }
+
+    let mut owners = ToolOwners::default();
     let mut merged: Vec<ClaudeMessage> = Vec::with_capacity(messages.len());
 
     for mut msg in messages {
         if msg.message_type != "user" {
+            owners.remember(&msg, merged.len());
             merged.push(msg);
             continue;
         }
@@ -1387,9 +1450,7 @@ fn merge_tool_execution_messages(messages: Vec<ClaudeMessage>) -> Vec<ClaudeMess
                 let indices: Vec<usize> = blocks
                     .iter()
                     .enumerate()
-                    .filter(|(_, block)| {
-                        block.get("type").and_then(Value::as_str) == Some("tool_result")
-                    })
+                    .filter(|(_, block)| is_tool_result(block))
                     .map(|(index, _)| index)
                     .collect();
                 if let Some(&index) = indices.first() {
@@ -1418,76 +1479,14 @@ fn merge_tool_execution_messages(messages: Vec<ClaudeMessage>) -> Vec<ClaudeMess
             }
         }
 
-        let Some(content_arr) = msg.content.as_ref().and_then(Value::as_array) else {
+        if !owners.move_results(&mut msg, |i, block| {
+            append_content_block(&mut merged[i], block);
+        }) {
             merged.push(msg);
-            continue;
-        };
-
-        let mut saw_tool_result = false;
-        let mut remaining_blocks: Vec<Value> = Vec::with_capacity(content_arr.len());
-
-        for block in content_arr {
-            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-                remaining_blocks.push(block.clone());
-                continue;
-            }
-
-            saw_tool_result = true;
-            let Some(tool_use_id) = block.get("tool_use_id").and_then(Value::as_str) else {
-                remaining_blocks.push(block.clone());
-                continue;
-            };
-
-            let mut merged_this_result = false;
-            for prev in merged.iter_mut().rev() {
-                if has_matching_tool_use(prev, tool_use_id) {
-                    append_content_block(prev, block.clone());
-                    merged_this_result = true;
-                    break;
-                }
-            }
-
-            if !merged_this_result {
-                remaining_blocks.push(block.clone());
-            }
-        }
-
-        if !saw_tool_result {
-            merged.push(msg);
-            continue;
-        }
-
-        if !remaining_blocks.is_empty() {
-            let mut remaining_msg = msg;
-            remaining_msg.content = Some(Value::Array(remaining_blocks));
-            merged.push(remaining_msg);
         }
     }
 
     merged
-}
-
-/// Return whether two messages belong to the same tool execution.
-fn has_matching_tool_use(msg: &ClaudeMessage, tool_use_id: &str) -> bool {
-    if msg.message_type != "assistant" {
-        return false;
-    }
-
-    let Some(arr) = msg.content.as_ref().and_then(Value::as_array) else {
-        return false;
-    };
-    arr.iter().any(|item| {
-        item.get("type").and_then(Value::as_str) == Some("tool_use")
-            && item.get("id").and_then(Value::as_str) == Some(tool_use_id)
-    })
-}
-
-/// Append a content block to a message content array.
-fn append_content_block(msg: &mut ClaudeMessage, block: Value) {
-    match &mut msg.content {
-        Some(Value::Array(arr)) => arr.push(block),
-        _ => msg.content = Some(Value::Array(vec![block])),
-    }
 }
 
 #[cfg(test)]
@@ -1496,6 +1495,63 @@ mod tests {
     use crate::test_utils::SandboxHome;
     use serde_json::json;
     use std::fs;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn palette_sessions_match_raw_and_listed_ids_without_widening_the_list() {
+        let home = SandboxHome::new();
+        let root = home.path().join(".claude/projects/-work-probe");
+        fs::create_dir_all(&root).unwrap();
+        for id in ["one", "two"] {
+            let line = json!({
+                "type":"user", "uuid":id, "sessionId":format!("actual-{id}"),
+                "timestamp":"2026-01-01T00:00:00Z",
+                "message":{"role":"user","content":id}
+            });
+            fs::write(root.join(format!("{id}.jsonl")), line.to_string()).unwrap();
+        }
+        let query = |ids| {
+            load_matching_provider_sessions(
+                "claude".to_owned(),
+                root.to_string_lossy().into_owned(),
+                Some(true),
+                ids,
+            )
+        };
+        let all = query(None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let first = &all[0];
+        assert_ne!(first.session_id, first.actual_session_id);
+        for id in [&first.session_id, &first.actual_session_id] {
+            let selected = query(Some(vec![id.clone(), id.clone()])).await.unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].file_path, first.file_path);
+        }
+        assert!(query(Some(vec![])).await.unwrap().is_empty());
+        assert!(query(Some(vec!["../two.jsonl".to_string()]))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_scans_wait_for_a_free_slot_but_share_one_queue_deadline() {
+        let slots = tokio::sync::Semaphore::new(1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let held = scan_permit(&slots, deadline).await.unwrap();
+        let mut queued = std::pin::pin!(scan_permit(&slots, deadline));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+
+        drop(held);
+        let next = queued.await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        // A stalled provider must not hold all remaining requests until
+        // the underlying database's busy timeout.
+        let expired = tokio::time::Instant::now();
+        assert!(scan_permit(&slots, expired).await.is_none());
+        drop(next);
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     async fn search_at_limit_one(
         provider: &str,
@@ -1873,6 +1929,75 @@ mod tests {
     }
 
     #[test]
+    fn global_search_ranks_equivalent_instants_stably_before_unparseable_times() {
+        let mut results = [
+            ("bad-a", "x"),
+            ("offset", "2026-01-01T09:00:00+09:00"),
+            ("bad-b", "z"),
+            ("utc", "2026-01-01T00:00:00Z"),
+            ("new", "2026-01-01T00:00:01Z"),
+        ]
+        .map(|(id, time)| {
+            let mut msg = make_message_with_uuid(id, "user", json!("Needle"));
+            msg.timestamp = time.into();
+            msg
+        });
+        rank_global_results(&mut results, "needle");
+        assert_eq!(
+            results.each_ref().map(|m| m.uuid.as_str()),
+            ["new", "offset", "utc", "bad-b", "bad-a"]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn parallel_scope_keeps_table_order_for_ties_and_filters_before_the_cap() {
+        let home = SandboxHome::new();
+        let log = concat!(
+            r#"{"type":"session","id":"sid","version":3,"cwd":"/work/demo"}"#,
+            "\n",
+            r#"{"type":"message","id":"first","message":{"role":"user","content":"needle","timestamp":1747000000000}}"#,
+            "\n",
+            r#"{"type":"message","id":"next","parentId":"first","message":{"role":"assistant","content":[{"type":"text","text":"needle second"}],"timestamp":1747000002000}}"#,
+            "\n"
+        );
+        for dir in [".omp", ".pi"] {
+            let project = home.path().join(dir).join("agent/sessions/demo");
+            fs::create_dir_all(&project).unwrap();
+            fs::write(project.join("log.jsonl"), log).unwrap();
+        }
+        let search = |limit, filters| {
+            search_all_providers(
+                None,
+                "needle".to_owned(),
+                Some(vec!["ompi".into(), "pi".into(), "pi".into()]),
+                None,
+                Some(filters),
+                Some(limit),
+                None,
+                Some(false),
+                None,
+            )
+        };
+        let both = search(2, json!({"messageType":"assistant"})).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].provider.as_deref(), Some("pi"));
+        assert_eq!(both[1].provider.as_deref(), Some("ompi"));
+        assert!(both.iter().all(|m| m.message_type == "assistant"));
+        let one = search(1, json!({"messageType":"assistant","sessionIds":["sid"]}))
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].provider.as_deref(), Some("pi"));
+        assert_eq!(one[0].parent_uuid, both[0].parent_uuid);
+        assert_eq!(one[0].parent_uuid.as_deref(), Some("first"));
+        assert!(search(2, json!({"sessionIds":["elsewhere"]}))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn global_search_ranking_prefers_conversation_roles_over_tool_matches() {
         let mut user = make_message_with_uuid(
             "user-text",
@@ -1900,7 +2025,7 @@ mod tests {
         tool.timestamp = "2026-02-19T12:00:00Z".to_string();
 
         let mut results = [tool, assistant, user];
-        results.sort_by(|a, b| compare_global_search_results(a, b, "wallpaper"));
+        rank_global_results(&mut results, "wallpaper");
 
         assert_eq!(
             results
@@ -1924,7 +2049,7 @@ mod tests {
             .collect();
 
         // offset 0 → newest two, chronological order preserved
-        let page = paginate_messages_chat_style(messages.clone(), 0, 2);
+        let page = window::page(messages.clone().into(), 0, 2, false);
         assert_eq!(page.total_count, 5);
         assert_eq!(
             page.messages
@@ -1937,7 +2062,7 @@ mod tests {
         assert_eq!(page.next_offset, 2);
 
         // walking backwards with next_offset
-        let page2 = paginate_messages_chat_style(messages.clone(), page.next_offset, 2);
+        let page2 = window::page(messages.clone().into(), page.next_offset, 2, false);
         assert_eq!(
             page2
                 .messages
@@ -1949,7 +2074,7 @@ mod tests {
         assert!(page2.has_more);
 
         // final partial page
-        let page3 = paginate_messages_chat_style(messages.clone(), page2.next_offset, 2);
+        let page3 = window::page(messages.clone().into(), page2.next_offset, 2, false);
         assert_eq!(
             page3
                 .messages
@@ -1962,7 +2087,7 @@ mod tests {
         assert_eq!(page3.next_offset, 5);
 
         // offset beyond the end → empty, no more
-        let past_end = paginate_messages_chat_style(messages, 10, 2);
+        let past_end = window::page(messages.into(), 10, 2, false);
         assert!(past_end.messages.is_empty());
         assert!(!past_end.has_more);
         assert_eq!(past_end.total_count, 5);
@@ -1970,7 +2095,7 @@ mod tests {
 
     #[test]
     fn paginate_chat_style_empty_input() {
-        let page = paginate_messages_chat_style(vec![], 0, 100);
+        let page = window::page(vec![].into(), 0, 100, false);
         assert!(page.messages.is_empty());
         assert_eq!(page.total_count, 0);
         assert!(!page.has_more);
@@ -2083,6 +2208,25 @@ mod tests {
         ];
         assert_eq!(select_wsl_vscode_base_index(&all_roots), Some(1));
         assert_eq!(select_wsl_vscode_base_index(&[]), None);
+    }
+
+    #[test]
+    fn merging_without_results_reuses_the_original_message_buffer() {
+        let messages = vec![
+            make_message("user", json!("first")),
+            make_message("assistant", json!([{"type": "text", "text": "reply"}])),
+            make_message_with_uuid("second", "user", json!([{"type": "text", "text": "next"}])),
+            make_message_with_uuid(
+                "pending",
+                "assistant",
+                json!([{"type": "tool_use", "name": "Read", "id": "unfinished"}]),
+            ),
+        ];
+        let buffer = messages.as_ptr();
+        let merged = merge_tool_execution_messages(messages);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[3].uuid, "pending");
+        assert_eq!(merged.as_ptr(), buffer);
     }
 
     #[test]

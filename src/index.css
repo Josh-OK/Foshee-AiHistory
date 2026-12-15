@@ -1364,6 +1364,13 @@
     margin-bottom: var(--prose-space-3) !important;
   }
 
+  /* A long log value can switch between Markdown and highlighted text.
+     Let both inherit the same fallback without changing normal word
+     boundaries, min-content widths, or white-space rules for code. */
+  [data-message-uuid] {
+    overflow-wrap: break-word;
+  }
+
   .prose h1 {
     font-size: var(--text-title) !important;
     line-height: var(--text-title--line-height) !important;

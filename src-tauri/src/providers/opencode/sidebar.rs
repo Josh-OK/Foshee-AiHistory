@@ -209,6 +209,11 @@ pub(crate) fn group_projects(
     db_file: &str,
     projects: Vec<ClaudeProject>,
 ) -> Vec<ListedProject> {
+    // A busy or empty store has no sidebar counts to adjust. Do not
+    // reopen it and spend another busy timeout on its schema.
+    if projects.is_empty() {
+        return Vec::new();
+    }
     let groups = groups_at(base, db_file, None);
     projects
         .into_iter()

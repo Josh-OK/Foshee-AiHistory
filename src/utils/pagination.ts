@@ -1,3 +1,5 @@
+import type { PaginationState } from "@/types";
+
 /**
  * Pagination Utilities
  *
@@ -133,3 +135,8 @@ export const isPaginationWithCount = (
 ): pagination is PaginationWithCount => {
   return "totalCount" in pagination;
 };
+
+/** Export, search and target resolution must cover both sides of a window. */
+export const hasUnloadedMessages = (
+  pagination: Pick<PaginationState, "hasMore" | "newerOffset">
+): boolean => pagination.hasMore || (pagination.newerOffset ?? 0) > 0;
