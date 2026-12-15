@@ -11,6 +11,13 @@ vi.mock("react-i18next", () => ({
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
+// A blurred shadow on every text bubble forces expensive repainting while
+// opening, searching and scrolling large transcripts in WebKitGTK.
+it.each(["user", "assistant"] as const)("renders %s text without a per-bubble shadow", (messageType) => {
+  render(<MessageContentDisplay content="Inspect the session" messageType={messageType} />, { wrapper });
+  expect(screen.getByText("Inspect the session").closest(".shadow-sm")).toBeNull();
+});
+
 /**
  * Conversation text is the body step (decision.html §4: body 15 = 대화 내용):
  * the user's own words, the assistant's markdown (`.prose`) and the

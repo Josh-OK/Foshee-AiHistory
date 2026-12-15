@@ -33,6 +33,7 @@
 //! Codex provider groups rollouts by `cwd`.
 
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{build_provider_message, search_json_value_case_insensitive};
 use chrono::{DateTime, Utc};
@@ -118,7 +119,15 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search across all Continue sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
-    search_for(&CONTINUE, query, limit)
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
+    search_for(&CONTINUE, query, limit, filters)
 }
 
 // ============================================================================
@@ -176,17 +185,9 @@ pub(crate) fn scan_in_for(f: &Family, base: &Path) -> Result<Vec<ClaudeProject>,
     let mut by_workspace: HashMap<String, Agg> = HashMap::new();
 
     for file in session_files(base) {
-        let Ok(data) = fs::read_to_string(&file) else {
+        let Some((workspace, session)) = listed_session(f, &file) else {
             continue;
         };
-        let mtime = file_mtime_rfc3339(&file);
-        let Some(doc) = parse_session_doc(&data, f.provider_id, &file_stem(&file), &mtime) else {
-            continue;
-        };
-        if doc.messages.is_empty() {
-            continue;
-        }
-        let workspace = workspace_key(&doc);
 
         let entry = by_workspace.entry(workspace).or_insert_with(|| Agg {
             session_count: 0,
@@ -194,9 +195,9 @@ pub(crate) fn scan_in_for(f: &Family, base: &Path) -> Result<Vec<ClaudeProject>,
             last_modified: String::new(),
         });
         entry.session_count += 1;
-        entry.message_count += doc.messages.len();
-        if mtime > entry.last_modified {
-            entry.last_modified = mtime;
+        entry.message_count += session.message_count;
+        if session.last_modified > entry.last_modified {
+            entry.last_modified = session.last_modified;
         }
     }
 
@@ -231,49 +232,11 @@ pub(crate) fn load_sessions_for(
 
     let mut sessions = Vec::new();
     for file in session_files(Path::new(&base)) {
-        let Ok(data) = fs::read_to_string(&file) else {
-            continue;
-        };
-        let mtime = file_mtime_rfc3339(&file);
-        let Some(doc) = parse_session_doc(&data, f.provider_id, &file_stem(&file), &mtime) else {
-            continue;
-        };
-        if doc.messages.is_empty() {
-            continue;
+        if let Some((workspace, session)) = listed_session(f, &file) {
+            if workspace == target {
+                sessions.push(session);
+            }
         }
-        let workspace = workspace_key(&doc);
-        if workspace != target {
-            continue;
-        }
-
-        let project_name = Path::new(&workspace)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let summary = doc
-            .title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| doc.first_user_text.clone().map(|t| summarize(&t)))
-            .or_else(|| Some(doc.session_id.clone()));
-
-        sessions.push(ClaudeSession {
-            session_id: file.to_string_lossy().to_string(),
-            actual_session_id: doc.session_id,
-            file_path: file.to_string_lossy().to_string(),
-            project_name,
-            message_count: doc.messages.len(),
-            first_message_time: mtime.clone(),
-            last_message_time: mtime.clone(),
-            last_modified: mtime,
-            has_tool_use: doc.has_tool_use,
-            has_errors: doc.has_errors,
-            summary,
-            is_renamed: doc.title.is_some(),
-            provider: Some(f.provider_id.to_string()),
-            storage_type: Some("json".to_string()),
-            entrypoint: None,
-        });
     }
 
     sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
@@ -309,15 +272,22 @@ pub(crate) fn search_for(
     f: &Family,
     query: &str,
     limit: usize,
+    filters: &SearchFilters<'_>,
 ) -> Result<Vec<ClaudeMessage>, String> {
     let Some(base) = base_path_for(f) else {
         return Ok(vec![]);
     };
-    Ok(search_in_for(f, Path::new(&base), query, limit))
+    Ok(search_in_for(f, Path::new(&base), query, limit, filters))
 }
 
 /// [`search_for`] parameterized by the sessions root (for tests).
-fn search_in_for(f: &Family, base: &Path, query: &str, limit: usize) -> Vec<ClaudeMessage> {
+fn search_in_for(
+    f: &Family,
+    base: &Path,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
@@ -334,9 +304,17 @@ fn search_in_for(f: &Family, base: &Path, query: &str, limit: usize) -> Vec<Clau
         let project_name = project_name_for(&workspace);
         let project_path = project_path_for(f, &workspace);
 
+        if !filters.matches_project(Some(&project_path), Some(&project_name))
+            || !filters.matches_session(&doc.session_id)
+        {
+            continue;
+        }
         // Reuse the exact messages (and their deterministic UUIDs) produced by
         // load_messages so global-search navigation resolves back correctly.
         for mut msg in doc.messages {
+            if !filters.matches_message(&msg) {
+                continue;
+            }
             let matched = msg
                 .content
                 .as_ref()
@@ -360,6 +338,48 @@ fn search_in_for(f: &Family, base: &Path, query: &str, limit: usize) -> Vec<Clau
 // ============================================================================
 // Shared helpers
 // ============================================================================
+
+/// Build the sidebar row once for discovery and reuse it across project views.
+fn listed_session(f: &Family, file: &Path) -> Option<(String, ClaudeSession)> {
+    super::summary_cache::file(f.provider_id, file, || {
+        let data = fs::read_to_string(file).ok()?;
+        let mtime = file_mtime_rfc3339(file);
+        let doc = parse_session_doc(&data, f.provider_id, &file_stem(file), &mtime)?;
+        if doc.messages.is_empty() {
+            return None;
+        }
+        let workspace = workspace_key(&doc);
+        let project_name = Path::new(&workspace)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let summary = doc
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| doc.first_user_text.clone().map(|t| summarize(&t)))
+            .or_else(|| Some(doc.session_id.clone()));
+
+        let session = ClaudeSession {
+            session_id: file.to_string_lossy().to_string(),
+            actual_session_id: doc.session_id,
+            file_path: file.to_string_lossy().to_string(),
+            project_name,
+            message_count: doc.messages.len(),
+            first_message_time: mtime.clone(),
+            last_message_time: mtime.clone(),
+            last_modified: mtime,
+            has_tool_use: doc.has_tool_use,
+            has_errors: doc.has_errors,
+            summary,
+            is_renamed: doc.title.is_some(),
+            provider: Some(f.provider_id.to_string()),
+            storage_type: Some("json".to_string()),
+            entrypoint: None,
+        };
+        Some((workspace, session))
+    })
+}
 
 /// The workspace a session is grouped under (`unknown` when it records none).
 fn workspace_key(doc: &SessionDoc) -> String {
@@ -773,7 +793,7 @@ fn is_symlink(path: &Path) -> bool {
 
 /// Confine `path` to the family's sessions root (defense-in-depth against
 /// traversal / symlink escapes). Canonicalizes both sides.
-fn validate_under_base(f: &Family, path: &Path) -> Result<(), String> {
+pub(super) fn validate_under_base(f: &Family, path: &Path) -> Result<(), String> {
     let base =
         base_path_for(f).ok_or_else(|| format!("{} sessions path not found", f.display_name))?;
     let canon_base = Path::new(&base)
@@ -1063,7 +1083,7 @@ mod tests {
             assert!(projects.iter().all(|p| p.name == "app"));
             assert_ne!(projects[0].path, projects[1].path);
 
-            let hits = search_in_for(family, base, "needle", 10);
+            let hits = search_in_for(family, base, "needle", 10, &SearchFilters::unrestricted());
             assert_eq!(hits.len(), 2);
             for hit in &hits {
                 let workspace = if hit.session_id == "sess-a" {

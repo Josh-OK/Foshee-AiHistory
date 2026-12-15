@@ -231,12 +231,59 @@ pub fn validate_custom_claude_path(base_path: &Path) -> Result<std::path::PathBu
     Ok(canonical_projects)
 }
 
+/// A character which might be produced by lowercasing another scalar.
+/// U+0130 expands to "i" plus a combining dot. Keep that second code
+/// point on the Unicode path as well.
+pub(crate) fn can_be_lowercase_output(c: char) -> bool {
+    c.is_lowercase() || c == '\u{307}'
+}
+
+/// Non-ASCII scalar values which can produce ASCII under Unicode
+/// lowercasing. U+0130 also produces a combining dot, so use the full
+/// lowercase mapping when this pair might matter.
+pub(crate) const ASCII_LOWERCASE_SOURCES: [(char, &str); 2] = [('i', "İ"), ('k', "\u{212a}")];
+
+pub(crate) fn contains_lowercase(text: &str, query_lower: &str) -> bool {
+    // Avoid rescanning a long query for every small JSON value. A Unicode
+    // lowercase mapping can expand the original UTF-8 representation.
+    if text.len() < query_lower.len() {
+        return !text.is_ascii() && text.to_lowercase().contains(query_lower);
+    }
+    if text.contains(query_lower) {
+        return true;
+    }
+    if !query_lower.chars().any(can_be_lowercase_output) {
+        return false;
+    }
+
+    // A run that lowercasing cannot produce must already occur verbatim,
+    // even in a mixed query such as "문서-Id". Skip folding on a miss.
+    if query_lower
+        .split(can_be_lowercase_output)
+        .find(|part| part.len() >= 3)
+        .is_some_and(|part| !text.contains(part))
+    {
+        return false;
+    }
+
+    // An ASCII query only needs ASCII case mapping, unless e.g. a Kelvin
+    // sign in the text could produce a "k". This also works on UTF-8 logs.
+    if query_lower.is_ascii()
+        && !ASCII_LOWERCASE_SOURCES
+            .iter()
+            .any(|&(letter, source)| query_lower.contains(letter) && text.contains(source))
+    {
+        return text.to_ascii_lowercase().contains(query_lower);
+    }
+    text.to_lowercase().contains(query_lower)
+}
+
 /// Recursively searches JSON string values for a lowercase query.
 ///
 /// `query_lower` must already be lowercased by the caller.
 pub fn search_json_value_case_insensitive(value: &serde_json::Value, query_lower: &str) -> bool {
     match value {
-        serde_json::Value::String(s) => s.to_lowercase().contains(query_lower),
+        serde_json::Value::String(s) => contains_lowercase(s, query_lower),
         serde_json::Value::Array(arr) => arr
             .iter()
             .any(|item| search_json_value_case_insensitive(item, query_lower)),
@@ -253,13 +300,13 @@ pub fn search_json_value_case_insensitive(value: &serde_json::Value, query_lower
 /// `query_lower` must already be lowercased by the caller.
 pub fn search_message_text_case_insensitive(message: &ClaudeMessage, query_lower: &str) -> bool {
     match message.content.as_ref() {
-        Some(Value::String(text)) => text.to_lowercase().contains(query_lower),
+        Some(Value::String(text)) => contains_lowercase(text, query_lower),
         Some(Value::Array(items)) => items.iter().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("text")
                 && item
                     .get("text")
                     .and_then(Value::as_str)
-                    .is_some_and(|text| text.to_lowercase().contains(query_lower))
+                    .is_some_and(|text| contains_lowercase(text, query_lower))
         }),
         _ => false,
     }
@@ -811,6 +858,128 @@ fn collect_workflow_agent_files(workflows_dir: &Path, files: &mut Vec<std::path:
 mod tests {
     use super::*;
     use crate::test_utils::make_encoded_path;
+
+    #[test]
+    fn search_recognizes_every_character_created_by_lowercasing() {
+        for c in char::MIN..=char::MAX {
+            if c.to_lowercase().ne([c]) {
+                assert!(c.to_lowercase().all(can_be_lowercase_output), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_accounts_for_all_non_ascii_lowercase_mappings_to_ascii() {
+        let from_unicode = ('\u{80}'..=char::MAX)
+            .flat_map(|source| {
+                source
+                    .to_lowercase()
+                    .filter(char::is_ascii)
+                    .map(move |output| (output, source.to_string()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            from_unicode,
+            ASCII_LOWERCASE_SOURCES.map(|(output, source)| (output, source.to_owned()))
+        );
+    }
+
+    #[test]
+    fn search_ascii_needles_match_lowercasing_for_unicode_text_and_long_runs() {
+        for (text, query) in [
+            ("한글 LoGs and FILE.TXT", "logs"),
+            ("한글 LoGs and FILE.TXT", "file.txt"),
+            ("İndex", "index"),
+            ("İ", "i\u{307}"),
+            ("Ⱥ", "ⱥ"),
+            ("AİBC", "ai"),
+            ("AİBC", "ibc"),
+            ("\u{212a}ELVIN", "kelv"),
+            ("A\u{212a}BⅢ", "akb"),
+            ("fooİ bar", "missing"),
+            ("한글 🚀 한글", "404"),
+            ("aaAAAab", "aaaab"),
+            ("aaAAAaa", "aaaab"),
+            ("x", "long"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                contains_lowercase(text, query),
+                text.to_lowercase().contains(query),
+                "{text:?}/{query:?}"
+            );
+        }
+        for (text, query) in [
+            ("문서-id", "문서-id"),
+            ("문서-Id", "문서-id"),
+            ("X-20491 E", "x-20491 e"),
+            ("로깅 메시지", "메시지 e"),
+            ("PRE\u{212a}-0067", "prek-0067"),
+            ("Aİ-0067", "ai\u{307}-0067"),
+            ("123!!Σ", "123!!σ"),
+            ("ΟΣ-456", "ος-456"),
+        ] {
+            assert_eq!(
+                contains_lowercase(text, query),
+                text.to_lowercase().contains(query),
+                "{text:?}/{query:?}"
+            );
+        }
+        assert!(!contains_lowercase("tiny", &"a".repeat(32_768)));
+        let text = format!("한글-{}X", "a".repeat(1024));
+        for n in [0, 1, 63, 64, 65, 1024] {
+            let prefix = "a".repeat(n);
+            assert!(contains_lowercase(&text, &format!("{prefix}x")));
+            assert!(!contains_lowercase(&text, &format!("{prefix}y")));
+        }
+    }
+
+    #[test]
+    fn search_lowercase_matches_the_unicode_reference() {
+        let texts = [
+            "plain ASCII | ABC | aBcD",
+            "URL/한글-문서 가나다",
+            "Üẞ İSTANBUL ΙΣΣ ΙΣ \u{212a}elvin",
+            "İÉŽ 四字 😀",
+            "ΣΣΣ Σς ςΣ",
+        ];
+        for s in texts {
+            for q in [
+                "",
+                "ABC",
+                "가나다",
+                "URL/한글",
+                "ẞ",
+                "É",
+                "KELVIN",
+                "i",
+                "\u{307}",
+                "σ",
+                "ς",
+                "四",
+                "😀",
+                "문서",
+            ] {
+                let lower = q.to_lowercase();
+                let expected = s.to_lowercase().contains(&lower);
+                let content = serde_json::json!([{"type":"text","text":s}]);
+                let msg = ClaudeMessage {
+                    content: Some(content.clone()),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    search_message_text_case_insensitive(&msg, &lower),
+                    expected,
+                    "{s} {q}"
+                );
+                assert_eq!(
+                    search_json_value_case_insensitive(&content, &lower),
+                    expected,
+                    "{s} {q}"
+                );
+            }
+        }
+    }
 
     // ===== par_map_bounded Tests =====
 

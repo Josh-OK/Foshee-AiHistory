@@ -107,6 +107,7 @@ const READ_ONLY_ALLOWED_API_PATHS: &[&str] = &[
     "/scan_projects",
     "/search_all_providers",
     "/search_messages",
+    "/search_session_messages",
     "/sync_menu_state",
     "/validate_claude_folder",
     "/validate_custom_claude_dir",
@@ -228,6 +229,7 @@ pub fn build_router(
         )
         .route("/get_session_subagents", post(h::get_session_subagents))
         .route("/search_messages", post(h::search_messages))
+        .route("/search_session_messages", post(h::search_session_messages))
         .route("/get_recent_edits", post(h::get_recent_edits))
         .route("/restore_file", post(h::restore_file))
         .route("/read_restore_target", post(h::read_restore_target))
@@ -1168,6 +1170,52 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn read_only_session_find_returns_positions_and_checks_history_roots() {
+        let home = crate::test_utils::SandboxHome::new();
+        for (provider, relative, row) in [
+            (
+                "claude",
+                ".claude/projects/find/s.jsonl",
+                serde_json::json!({"sessionId":"s","uuid":"one","type":"user","message":{"role":"user","content":"Find me find"}}),
+            ),
+            (
+                "qoder",
+                ".qoder/projects/find/s.jsonl",
+                serde_json::json!({"sessionId":"s","uuid":"one","type":"user","message":{"role":"user","content":"Find me find"}}),
+            ),
+            (
+                "codex",
+                ".codex/sessions/rollout-find.jsonl",
+                serde_json::json!({"type":"response_item","payload":{"type":"message","id":"one","role":"user","content":[{"type":"input_text","text":"Find me find"}]}}),
+            ),
+        ] {
+            let path = home.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, row.to_string()).unwrap();
+            let args = serde_json::json!({"provider":provider,"sessionPath":path,"query":"FIND","filterType":"content","excludeSidechain":true,"showSystemMessages":false,"hiddenUuids":[]});
+            let (status, response) = post_read_only("search_session_messages", args.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(
+                response,
+                serde_json::json!([{"messageUuid":"one","messageIndex":0,"matchCount":2}])
+            );
+            let mut hidden = args.clone();
+            hidden["hiddenUuids"] = serde_json::json!(["one"]);
+            let (status, response) = post_read_only("search_session_messages", hidden).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response, serde_json::json!([]));
+            let outside = tempfile::tempdir().unwrap();
+            let path = outside.path().join("rollout-secret.jsonl");
+            std::fs::write(&path, row.to_string()).unwrap();
+            let mut bad = args;
+            bad["sessionPath"] = serde_json::json!(path);
+            let (status, _) = post_read_only("search_session_messages", bad).await;
+            assert_ne!(status, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn result_metadata_http_matches_native_for_claude_and_codex_windows() {
         use crate::commands::tool_result_metadata_tests::{
             assert_source_metadata, CLAUDE_FIXTURE, CODEX_FIXTURE,
@@ -1842,6 +1890,10 @@ mod tests {
                 }),
             ),
             (
+                "search_session_messages",
+                serde_json::json!({ "provider": "claude", "sessionPath": fifo_path, "query":"find" }),
+            ),
+            (
                 "get_conversation_branches",
                 serde_json::json!({ "provider": "claude", "sessionPath": fifo_path }),
             ),
@@ -1885,6 +1937,7 @@ mod tests {
                 ("load_provider_messages", refused.clone()),
                 ("load_provider_messages_paginated", refused.clone()),
                 ("get_provider_message_offset", refused.clone()),
+                ("search_session_messages", refused.clone()),
                 ("get_conversation_branches", refused.clone()),
                 ("get_session_token_stats", refused.clone()),
                 ("get_recent_edits", refused),

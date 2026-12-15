@@ -339,17 +339,21 @@ export interface MessageNode {
 // ============================================================================
 
 export interface MessagePage {
+  /** A single Claude transcript can attest to an unchanged earlier prefix. */
+  revision?: { id: string; appended_to?: string };
   messages: ClaudeMessage[];
   total_count: number;
   has_more: boolean;
   next_offset: number;
 }
 
-/**
- * @deprecated Pagination is no longer used as we load all messages at once.
- * Kept for backward compatibility.
- */
+/** A contiguous range measured from the newest end in backend indices. */
 export interface PaginationState {
+  /** Present while all pages are from the same indexed transcript. */
+  revisionId?: string;
+  /** Newer rows outside the window after a deep jump. Absent at the live tail. */
+  newerOffset?: number;
+  /** Exclusive end of the loaded range, including any unloaded newer rows. */
   currentOffset: number;
   pageSize: number;
   totalCount: number;

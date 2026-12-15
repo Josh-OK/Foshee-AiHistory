@@ -33,6 +33,7 @@
 //! adds current-title, auxiliary-usage, compaction, and harness record types.
 //! `ompi.rs` reuses this format-aware core with the OMP store root.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -123,7 +124,19 @@ pub fn load_stats_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, Str
 
 /// Search across all Pi sessions.
 pub fn search(query: &str, max_results: usize) -> Result<Vec<ClaudeMessage>, String> {
-    Ok(search_store(&PI_STORE, query, max_results))
+    Ok(search_with_filters(
+        query,
+        max_results,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    max_results: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
+    search_store(&PI_STORE, query, max_results, filters)
 }
 
 // ============================================================================
@@ -184,10 +197,9 @@ pub(crate) fn load_sessions_of_reporting(
 
     let mut sessions = Vec::new();
     for file in session_files(dir, report) {
-        let Some(data) = report.read_to_string(&file) else {
-            continue;
-        };
-        let Some(meta) = session_meta(&data) else {
+        let Some(meta) = super::summary_cache::file(store.id, &file, || {
+            session_meta(&report.read_to_string(&file)?)
+        }) else {
             continue;
         };
         let mtime = file_mtime_rfc3339(&file);
@@ -254,7 +266,15 @@ fn load_messages_with_mode(
     })
 }
 
-pub(crate) fn search_store(store: &PiStore, query: &str, max_results: usize) -> Vec<ClaudeMessage> {
+pub(crate) fn search_store(
+    store: &PiStore,
+    query: &str,
+    max_results: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
+    if max_results == 0 {
+        return Vec::new();
+    }
     let Some(root) = store.sessions_root() else {
         return vec![];
     };
@@ -268,9 +288,25 @@ pub(crate) fn search_store(store: &PiStore, query: &str, max_results: usize) -> 
     for dir in project_dirs(&root, &unreported) {
         let project_path = project_path_for(&dir);
         for file in session_files(&dir, &unreported) {
-            let Ok(data) = fs::read_to_string(&file) else {
+            let Some(data) = unreported.read_to_string(&file) else {
                 continue;
             };
+            if !filters.matches_session(&session_identity(&data).0) {
+                continue;
+            }
+            // Deriving the project name scans the entire transcript for
+            // metadata. Defer until this file has a candidate hit.
+            let mut candidates = entries(&data, store.id, ParseMode::Transcript)
+                .filter(|msg| {
+                    filters.matches_message(msg)
+                        && msg.content.as_ref().is_some_and(|c| {
+                            super::result_evidence::content_matches(c, &query_lower)
+                        })
+                })
+                .peekable();
+            if candidates.peek().is_none() {
+                continue;
+            }
             let project_name = session_meta(&data)
                 .and_then(|m| m.cwd)
                 .as_deref()
@@ -281,20 +317,16 @@ pub(crate) fn search_store(store: &PiStore, query: &str, max_results: usize) -> 
                         .unwrap_or_else(|| c.to_string())
                 })
                 .unwrap_or_default();
-            for mut msg in parse_messages(&data, store.id) {
-                if results.len() >= max_results {
-                    return results;
-                }
-                let matched = msg
-                    .content
-                    .as_ref()
-                    .map(|c| super::result_evidence::content_matches(c, &query_lower))
-                    .unwrap_or(false);
-                if matched {
-                    msg.project_name = Some(project_name.clone());
-                    msg.project_path = Some(project_path.clone());
-                    results.push(msg);
-                }
+            if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+                continue;
+            }
+            for mut msg in candidates.take(max_results - results.len()) {
+                msg.project_name = Some(project_name.clone());
+                msg.project_path = Some(project_path.clone());
+                results.push(msg);
+            }
+            if results.len() == max_results {
+                return results;
             }
         }
     }
@@ -352,10 +384,9 @@ pub(crate) fn scan_projects_in(
         let mut actual_path: Option<String> = None;
 
         for file in session_files(&dir, report) {
-            let Some(data) = report.read_to_string(&file) else {
-                continue;
-            };
-            let Some(meta) = session_meta(&data) else {
+            let Some(meta) = super::summary_cache::file(provider, &file, || {
+                session_meta(&report.read_to_string(&file)?)
+            }) else {
                 continue;
             };
             session_count += 1;
@@ -402,6 +433,7 @@ pub(crate) fn scan_projects_in(
 // Pure parsing (unit-testable)
 // ============================================================================
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SessionMeta {
     id: String,
     cwd: Option<String>,
@@ -564,11 +596,11 @@ enum ParseMode {
 /// Parse the user-visible transcript. Metadata records are retained as ancestry
 /// bridges even when they do not produce a rendered message.
 fn parse_messages(data: &str, provider: &'static str) -> Vec<ClaudeMessage> {
-    parse_entries(data, provider, ParseMode::Transcript)
+    entries(data, provider, ParseMode::Transcript).collect()
 }
 
 fn parse_stats_messages(data: &str, provider: &'static str) -> Vec<ClaudeMessage> {
-    parse_entries(data, provider, ParseMode::Stats)
+    entries(data, provider, ParseMode::Stats).collect()
 }
 
 fn parsed_records(data: &str) -> impl Iterator<Item = Value> + '_ {
@@ -637,41 +669,47 @@ fn normalize_legacy_record(
     }
 }
 
-fn parse_entries(data: &str, provider: &'static str, mode: ParseMode) -> Vec<ClaudeMessage> {
+fn entries<'a>(
+    data: &'a str,
+    provider: &'static str,
+    mode: ParseMode,
+) -> impl Iterator<Item = ClaudeMessage> + 'a {
     let (session_id, version) = session_identity(data);
     let mut legacy_parent_id = None;
     let mut nearest_visible_by_id: HashMap<String, Option<String>> = HashMap::new();
-    let mut messages = Vec::new();
-
     // Session entries are append-only, so every valid parent has already been
     // seen. Retain only its nearest visible ancestor instead of every JSON DOM.
-    for (index, mut record) in parsed_records(data).enumerate() {
-        normalize_legacy_record(&mut record, index, version, &mut legacy_parent_id);
+    parsed_records(data)
+        .enumerate()
+        .filter_map(move |(index, mut record)| {
+            normalize_legacy_record(&mut record, index, version, &mut legacy_parent_id);
 
-        let current_id = record_id(&record);
-        let raw_parent_id = record_parent(&record);
-        let visible_parent_id = raw_parent_id.as_ref().and_then(|parent_id| {
-            if current_id.as_deref() == Some(parent_id) {
-                None
+            let current_id = record_id(&record);
+            let raw_parent_id = record_parent(&record);
+            let visible_parent_id = raw_parent_id.as_ref().and_then(|parent_id| {
+                if current_id.as_deref() == Some(parent_id) {
+                    None
+                } else {
+                    nearest_visible_by_id.get(parent_id).cloned().flatten()
+                }
+            });
+            let converted = match mode {
+                ParseMode::Transcript => convert_transcript_entry(&record, &session_id, provider),
+                ParseMode::Stats => convert_stats_entry(&record, &session_id, provider),
+            };
+
+            if let Some(mut message) = converted {
+                message.parent_uuid = visible_parent_id;
+                let visible_id = message.uuid.clone();
+                nearest_visible_by_id.insert(visible_id.clone(), Some(visible_id));
+                Some(message)
             } else {
-                nearest_visible_by_id.get(parent_id).cloned().flatten()
+                if let Some(id) = current_id {
+                    nearest_visible_by_id.insert(id, visible_parent_id);
+                }
+                None
             }
-        });
-        let converted = match mode {
-            ParseMode::Transcript => convert_transcript_entry(&record, &session_id, provider),
-            ParseMode::Stats => convert_stats_entry(&record, &session_id, provider),
-        };
-
-        if let Some(mut message) = converted {
-            message.parent_uuid = visible_parent_id;
-            let visible_id = message.uuid.clone();
-            nearest_visible_by_id.insert(visible_id.clone(), Some(visible_id));
-            messages.push(message);
-        } else if let Some(id) = current_id {
-            nearest_visible_by_id.insert(id, visible_parent_id);
-        }
-    }
-    messages
+        })
 }
 
 fn convert_transcript_entry(
@@ -1252,7 +1290,7 @@ fn summarize(text: &str) -> String {
 /// sessions root. Without this, `provider:"pi"` could be used to enumerate or
 /// parse arbitrary directories/files on disk just by passing a path outside
 /// `~/.pi/agent/sessions`.
-fn validate_under_root(store: &PiStore, path: &Path) -> Result<(), String> {
+pub(super) fn validate_under_root(store: &PiStore, path: &Path) -> Result<(), String> {
     if is_symlink(path) {
         return Err("Path must not be a symlink".to_string());
     }

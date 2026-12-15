@@ -26,6 +26,8 @@
 //! A thread is named after the conversation it continues, so a database that
 //! holds both generations lists such a session once, from the thread.
 
+use super::search_hits::RankedHits;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -42,7 +44,7 @@ const PROJECT_KEY: &str = "__all__";
 /// Sentinel session id for legacy responses with no conversation.
 const NO_CONVERSATION: &str = "__none__";
 
-fn get_db_path() -> Option<PathBuf> {
+pub(super) fn get_db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("LLM_USER_PATH") {
         let p = p.trim();
         if !p.is_empty() {
@@ -126,6 +128,7 @@ const STORE_TABLES: [&str; 4] = ["threads", "turns", "messages", "parts"];
 /// Which generations of tables a logs database has. A fresh llm >= 0.32
 /// database still creates the empty legacy tables, but a database from a
 /// future version, or a trimmed copy, need have neither generation.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Layout {
     /// `threads`, `turns`, `messages` and `parts` (llm >= 0.32).
     store: bool,
@@ -267,16 +270,14 @@ fn project_stats(
     report: &ScanReport,
 ) -> Result<(usize, usize, String), String> {
     let _snapshot = read_snapshot(conn)?;
-    let layout = detect_layout(conn, db, report)?;
+    let (layout, threads) = listed_threads(conn, db, report)?;
     let mut sessions = 0;
     let mut messages = 0;
     let mut last: Option<String> = None;
-    if layout.store {
-        for session in store_sessions(conn, db, report)? {
-            sessions += 1;
-            messages += session.message_count;
-            last = later(last, session.last_message_time);
-        }
+    for session in threads {
+        sessions += 1;
+        messages += session.message_count;
+        last = later(last, session.last_message_time);
     }
     if layout.legacy {
         let (legacy_sessions, legacy_messages, legacy_last) =
@@ -375,16 +376,42 @@ fn load_sessions_conn_reporting(
     report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
     let _snapshot = read_snapshot(conn)?;
-    let layout = detect_layout(conn, db, report)?;
-    let mut sessions = Vec::new();
-    if layout.store {
-        sessions.extend(store_sessions(conn, db, report)?);
-    }
+    let (layout, mut sessions) = listed_threads(conn, db, report)?;
     if layout.legacy {
         sessions.extend(legacy_sessions(conn, db, report, &layout)?);
     }
     sessions.sort_by_key(|s| std::cmp::Reverse(ts_key(&s.last_message_time)));
     Ok(sessions)
+}
+
+/// Both discovery and the sidebar walk the same recursive message chains.
+/// This is the first read of the deferred transaction. Only reuse summaries
+/// when the schema and thread chain were read without skipped rows.
+fn listed_threads(
+    conn: &Connection,
+    db: &Path,
+    report: &ScanReport,
+) -> Result<(Layout, Vec<ClaudeSession>), String> {
+    let file = Path::new(conn.path().unwrap_or_default());
+    super::summary_cache::try_read(
+        PROVIDER,
+        file,
+        || {
+            if !file.is_absolute() || !report.is_empty() {
+                return None;
+            }
+            super::message_source::Version::database(file.to_owned())
+        },
+        || {
+            let layout = detect_layout(conn, db, report)?;
+            let sessions = if layout.store {
+                store_sessions(conn, db, report)?
+            } else {
+                Vec::new()
+            };
+            Ok((layout, sessions))
+        },
+    )
 }
 
 /// Every thread of the content-addressed store as a session. A thread's
@@ -552,6 +579,12 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 }
 
 fn load_messages_conn(conn: &Connection, id: &str) -> Result<Vec<ClaudeMessage>, String> {
+    // Pin one version of the tip, its ancestors, turns and parts. Otherwise
+    // SQLite reopens the read transaction for every single parts lookup.
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| read_snapshot(conn))
+        .transpose()?;
     let layout = detect_layout(conn, Path::new(""), &ScanReport::default())?;
     // A thread wins over a conversation of the same id: it holds the whole
     // history (see `legacy_scope`).
@@ -1101,24 +1134,40 @@ fn load_legacy_messages(conn: &Connection, conv_id: &str) -> Result<Vec<ClaudeMe
 
 /// Search across all `llm` prompts and responses.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    search_conn(&open_db()?, query, limit)
+    search_conn(&open_db()?, query, limit, filters)
 }
 
-fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+fn search_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
+    if !filters.matches_project(Some(&project_path()), Some("llm")) {
+        return Ok(Vec::new());
+    }
     let layout = detect_layout(conn, Path::new(""), &ScanReport::default())?;
     let mut results = Vec::new();
     // `turn_search` is the producer's own search text (`prompt` and
     // `response` of each turn); it is created together with the store.
     if layout.store && has_table(conn, "turn_search").map_err(|e| e.to_string())? {
-        results.extend(search_store(conn, query, limit)?);
+        results.extend(search_store(conn, query, limit, filters)?);
     }
     if layout.legacy {
-        results.extend(search_legacy(conn, &layout, query, limit)?);
+        results.extend(search_legacy(conn, &layout, query, limit, filters)?);
     }
-    results.sort_by_key(|m| std::cmp::Reverse(ts_key(&m.timestamp)));
+    sort_search_hits(&mut results);
     results.truncate(limit);
     Ok(results)
 }
@@ -1219,10 +1268,13 @@ fn legacy_search_scope(layout: &Layout) -> &'static str {
     }
 }
 
+fn sort_search_hits(hits: &mut [ClaudeMessage]) {
+    hits.sort_by_cached_key(|m| std::cmp::Reverse(ts_key(&m.timestamp)));
+}
+
 /// One search hit: whichever side of the exchange matched `query_lower`.
 fn push_hits(
-    results: &mut Vec<ClaudeMessage>,
-    limit: usize,
+    results: &mut RankedHits<'_>,
     query_lower: &str,
     session_id: &str,
     ts: &str,
@@ -1230,7 +1282,7 @@ fn push_hits(
 ) {
     let project_path = project_path();
     for (uuid, role, text, model) in sides {
-        if results.len() >= limit {
+        if results.source_full() {
             break;
         }
         let Some(text) = text.filter(|t| !t.is_empty()) else {
@@ -1263,6 +1315,7 @@ fn search_store(
     conn: &Connection,
     query: &str,
     limit: usize,
+    filters: &SearchFilters<'_>,
 ) -> Result<Vec<ClaudeMessage>, String> {
     let pattern = like_pattern(query);
     let query_lower = query.to_lowercase();
@@ -1290,15 +1343,18 @@ fn search_store(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut results = Vec::new();
+    let mut results = RankedHits::new(limit, filters, sort_search_hits);
     for row in rows.flatten() {
-        if results.len() >= limit {
+        if results.source_full() {
             break;
         }
         let (turn_id, thread_id, parent, tip, prompt, response, model, dt) = row;
         let Some(thread_id) = thread_id else {
             continue;
         };
+        if !filters.matches_session(&thread_id) {
+            continue;
+        }
         let ts = normalize_utc_ts(&dt.unwrap_or_default());
         // A turn's prompt and response can span several messages: anchor
         // each hit on the message that holds the matched text, falling back
@@ -1348,7 +1404,6 @@ fn search_store(
         .unwrap_or_else(|| format!("{turn_id}-asst"));
         push_hits(
             &mut results,
-            limit,
             &query_lower,
             &thread_id,
             &ts,
@@ -1358,7 +1413,7 @@ fn search_store(
             ],
         );
     }
-    Ok(results)
+    Ok(results.into_candidates())
 }
 
 /// Hits in the legacy `responses`, minus the conversations a thread owns.
@@ -1367,6 +1422,7 @@ fn search_legacy(
     layout: &Layout,
     query: &str,
     limit: usize,
+    filters: &SearchFilters<'_>,
 ) -> Result<Vec<ClaudeMessage>, String> {
     let pattern = like_pattern(query);
     let query_lower = query.to_lowercase();
@@ -1393,13 +1449,16 @@ fn search_legacy(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut results = Vec::new();
+    let mut results = RankedHits::new(limit, filters, sort_search_hits);
     for row in rows.flatten() {
-        if results.len() >= limit {
+        if results.source_full() {
             break;
         }
         let (id, conv_id, prompt, response, model, dt) = row;
         let conv = conv_id.unwrap_or_else(|| NO_CONVERSATION.to_string());
+        if !filters.matches_session(&conv) {
+            continue;
+        }
         let ts = normalize_utc_ts(&dt.unwrap_or_default());
         // A response of a conversation a thread owns (it was continued after
         // the upgrade) is a message of that thread: anchor the hit on it.
@@ -1417,7 +1476,6 @@ fn search_legacy(
         let asst_uuid = anchor("assistant", &response, format!("{id}-asst"))?;
         push_hits(
             &mut results,
-            limit,
             &query_lower,
             &conv,
             &ts,
@@ -1427,7 +1485,7 @@ fn search_legacy(
             ],
         );
     }
-    Ok(results)
+    Ok(results.into_candidates())
 }
 
 // ============================================================================
@@ -1531,12 +1589,13 @@ mod tests {
     #[test]
     fn search_matches_prompt_or_response_and_tags_project() {
         let conn = fixture_db();
-        let results = search_conn(&conn, "LOGIN", 10).unwrap();
+        let results = search_conn(&conn, "LOGIN", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(results.len(), 1); // only the prompt of r1 matches
         assert_eq!(results[0].project_name.as_deref(), Some("llm"));
         assert_eq!(results[0].role.as_deref(), Some("user"));
 
-        let resp = search_conn(&conn, "one-shot answer", 10).unwrap();
+        let resp =
+            search_conn(&conn, "one-shot answer", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(resp.len(), 1);
         assert_eq!(resp[0].role.as_deref(), Some("assistant"));
     }
@@ -1545,7 +1604,7 @@ mod tests {
     fn search_hits_carry_scanned_project_path() {
         let conn = fixture_db();
         let projects = scan_in_conn(&conn).unwrap();
-        let results = search_conn(&conn, "one-shot", 10).unwrap();
+        let results = search_conn(&conn, "one-shot", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(results.len(), 2);
         for hit in &results {
             assert_eq!(hit.project_path.as_ref(), Some(&projects[0].path));
@@ -2084,6 +2143,27 @@ mod tests {
     }
 
     #[test]
+    fn transcript_uses_the_callers_snapshot_and_releases_its_own() {
+        let conn = store_db();
+        let original = load_messages_conn(&conn, ECHO_THREAD).unwrap();
+        assert!(!original.is_empty() && conn.is_autocommit());
+        let tx = read_snapshot(&conn).unwrap();
+        tx.execute(
+            "UPDATE threads SET tip_message_hash = NULL WHERE id = ?1",
+            [ECHO_THREAD],
+        )
+        .unwrap();
+        assert!(load_messages_conn(&tx, ECHO_THREAD).unwrap().is_empty());
+        assert!(!tx.is_autocommit());
+        tx.rollback().unwrap();
+        assert_eq!(
+            load_messages_conn(&conn, ECHO_THREAD).unwrap().len(),
+            original.len()
+        );
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
     fn thread_messages_take_time_model_and_usage_from_their_turn() {
         let conn = store_db();
         let msgs = load_messages_conn(&conn, ECHO_THREAD).unwrap();
@@ -2149,7 +2229,7 @@ mod tests {
     #[test]
     fn store_search_anchors_hits_on_thread_messages() {
         let conn = store_db();
-        let hits = search_conn(&conn, "boom", 10).unwrap();
+        let hits = search_conn(&conn, "boom", 10, &SearchFilters::unrestricted()).unwrap();
         // The prompt of the boom turn and the response that echoes the failure.
         assert_eq!(hits.len(), 2);
         let user = hits
@@ -2172,7 +2252,12 @@ mod tests {
         assert!(loaded.iter().any(|m| m.uuid == user.uuid));
         assert!(loaded.iter().any(|m| m.uuid == asst.uuid));
 
-        assert_eq!(search_conn(&conn, "BOOM", 1).unwrap().len(), 1);
+        assert_eq!(
+            search_conn(&conn, "BOOM", 1, &SearchFilters::unrestricted())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2231,7 +2316,7 @@ mod tests {
 
         // A response of the shared conversation that has no turn (it predates
         // the thread) stays searchable, as a hit in the thread's session.
-        let hits = search_conn(&conn, "legacy", 10).unwrap();
+        let hits = search_conn(&conn, "legacy", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.session_id == SYSTEM_THREAD));
         // One with a turn of the same id (a dual-write era row) is found
@@ -2243,10 +2328,11 @@ mod tests {
             [SYSTEM_THREAD],
         )
         .unwrap();
-        let hits = search_conn(&conn, "module.exports", 10).unwrap();
+        let hits =
+            search_conn(&conn, "module.exports", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].uuid, "b2:405da203466b99d4034c35f3ddcd3532");
-        let hits = search_conn(&conn, "answer", 10).unwrap();
+        let hits = search_conn(&conn, "answer", 10, &SearchFilters::unrestricted()).unwrap();
         let sessions_hit: Vec<&str> = hits.iter().map(|h| h.session_id.as_str()).collect();
         assert!(sessions_hit.contains(&"c-old") && sessions_hit.contains(&NO_CONVERSATION));
     }
@@ -2268,7 +2354,9 @@ mod tests {
         assert!(scan_in_conn(&conn).unwrap().is_empty());
         assert!(load_sessions_conn(&conn).unwrap().is_empty());
         assert!(load_messages_conn(&conn, "x").unwrap().is_empty());
-        assert!(search_conn(&conn, "x", 5).unwrap().is_empty());
+        assert!(search_conn(&conn, "x", 5, &SearchFilters::unrestricted())
+            .unwrap()
+            .is_empty());
     }
 
     // The shapes below are not in the captured sample (it used no `-f`, no
@@ -2566,7 +2654,7 @@ mod tests {
 
         // A word only the pre-upgrade responses have is found once, on the
         // message of the thread that holds it.
-        let hits = search_conn(&conn, "zebra", 10).unwrap();
+        let hits = search_conn(&conn, "zebra", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         let user = hits
             .iter()
@@ -2589,7 +2677,7 @@ mod tests {
         assert!(loaded.iter().any(|m| m.uuid == asst.uuid));
 
         // Text the new turn has is found through `turn_search`, once.
-        let hits = search_conn(&conn, "new one", 10).unwrap();
+        let hits = search_conn(&conn, "new one", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].uuid, "b2:u3");
     }
@@ -2640,12 +2728,22 @@ mod tests {
             [],
         )
         .unwrap();
-        let hits = search_conn(&conn, "école", 10).unwrap();
+        let hits = search_conn(&conn, "école", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].uuid, "b2:u");
-        assert_eq!(search_conn(&conn, "ünïcode", 10).unwrap().len(), 1);
+        assert_eq!(
+            search_conn(&conn, "ünïcode", 10, &SearchFilters::unrestricted())
+                .unwrap()
+                .len(),
+            1
+        );
         // ASCII queries still fold ASCII case.
-        assert_eq!(search_conn(&conn, "PARIS", 10).unwrap().len(), 1);
+        assert_eq!(
+            search_conn(&conn, "PARIS", 10, &SearchFilters::unrestricted())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2696,7 +2794,7 @@ mod tests {
             },
         );
         insert_search(&conn, "turn1", "question", "alpha keyword");
-        let hits = search_conn(&conn, "alpha", 10).unwrap();
+        let hits = search_conn(&conn, "alpha", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].uuid, "b2:a1");
         let loaded = load_messages_conn(&conn, "t1").unwrap();

@@ -34,12 +34,15 @@
 //! per-conversation markdown, `scratch/`) are intentionally NOT parsed.
 
 use crate::commands::antigravity::{load_conversation_summaries_map, ConversationSummaryMeta};
+use crate::commands::session::SearchFilters;
+use crate::commands::stats::session_files::{open_history_file, open_session_file};
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{is_symlink, search_json_value_case_insensitive};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 /// The CLI layout is exposed through the existing `antigravity` provider id
@@ -101,10 +104,32 @@ pub fn load_sessions(workspace: &str) -> Result<Vec<ClaudeSession>, String> {
         .unwrap_or_default())
 }
 
+/// The whole CLI store, grouped once even when projects share a name.
+/// The two statistics views use exactly the sidebar's workspace keys.
+pub(crate) fn stats_sessions() -> Vec<(String, ClaudeSession)> {
+    let Some(root) = default_root().filter(|root| !is_symlink(root) && root.is_dir()) else {
+        return Vec::new();
+    };
+    collect_sessions(&root)
+        .into_iter()
+        .filter_map(|session| {
+            let path = project_path_for_workspace(&session.workspace);
+            Some((path, session.into_claude_session(&root)?))
+        })
+        .collect()
+}
+
 /// True when `session_path` is a valid CLI session directory under the
 /// default root — used by the shared provider to route `load_messages`.
 pub(crate) fn owns_session_path(session_path: &str) -> bool {
     default_root().is_some_and(|root| validate_session_dir(&root, session_path).is_ok())
+}
+
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let root = default_root()?;
+    let dir = validate_session_dir(&root, session_path).ok()?;
+    Version::file(transcript_path(&dir))?.optional(root.join(HISTORY_FILE))
 }
 
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
@@ -115,9 +140,17 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 /// Content search across CLI transcripts. Tolerant: errors degrade to an
 /// empty result set.
 pub fn search(query: &str, limit: usize) -> Vec<ClaudeMessage> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(super) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     default_root()
         .filter(|root| !is_symlink(root) && root.is_dir())
-        .map(|root| search_from_root(&root, query, limit))
+        .map(|root| search_from_root(&root, query, limit, filters))
         .unwrap_or_default()
 }
 
@@ -135,14 +168,13 @@ pub(crate) fn scan_projects_from_root(root: &Path) -> Vec<ClaudeProject> {
 
     let mut by_workspace: HashMap<String, Acc> = HashMap::new();
     for session in collect_sessions(root) {
-        let last = session
-            .messages
-            .last()
-            .map(|m| m.timestamp.clone())
-            .unwrap_or_default();
+        let Some(meta) = session.metadata(root) else {
+            continue;
+        };
+        let last = meta.last;
         let acc = by_workspace.entry(session.workspace).or_default();
         acc.session_count += 1;
-        acc.message_count += session.messages.len();
+        acc.message_count += meta.count;
         if last > acc.last_modified {
             acc.last_modified = last;
         }
@@ -172,7 +204,7 @@ pub(crate) fn load_sessions_from_root(root: &Path, workspace: &str) -> Vec<Claud
     let mut sessions: Vec<ClaudeSession> = collect_sessions(root)
         .into_iter()
         .filter(|session| session.workspace == workspace)
-        .map(CliSession::into_claude_session)
+        .filter_map(|session| session.into_claude_session(root))
         .collect();
 
     sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
@@ -190,18 +222,23 @@ pub(crate) fn load_messages_from_root(
         .ok_or("Antigravity CLI session path has no directory name")?;
 
     let transcript = transcript_path(&session_dir);
-    let fallback_ts = read_index(root)
-        .get(&conversation_id)
-        .and_then(|entry| entry.timestamp_ms)
-        .map(super::antigravity::ms_to_rfc3339)
-        .or_else(|| file_modified_iso(&transcript))
-        .unwrap_or_default();
-
-    Ok(parse_transcript(
-        &transcript,
-        &conversation_id,
-        &fallback_ts,
-    ))
+    // Most current transcripts supply the time on the first step. Avoid
+    // reading the entire history index once per session on that path.
+    let fallback = || {
+        read_index(root)
+            .get(&conversation_id)
+            .and_then(|entry| entry.timestamp_ms)
+            .map(super::antigravity::ms_to_rfc3339)
+            .or_else(|| file_modified_iso(&transcript))
+            .unwrap_or_default()
+    };
+    let mut messages = Vec::new();
+    visit_transcript(&session_dir, &conversation_id, fallback, |message| {
+        messages.push(message);
+        true
+    })
+    .map_err(|e| format!("Failed to read Antigravity CLI transcript: {e}"))?;
+    Ok(messages)
 }
 
 /// The project path (`antigravity-cli://<workspace>`) the project list puts
@@ -217,26 +254,39 @@ pub(crate) fn project_path_for_conversation(root: &Path, conversation_id: &str) 
     project_path_for_workspace(&workspace)
 }
 
-pub(crate) fn search_from_root(root: &Path, query: &str, limit: usize) -> Vec<ClaudeMessage> {
+pub(crate) fn search_from_root(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
+    if limit == 0 {
+        return results;
+    }
 
     for session in collect_sessions(root) {
         let project_name = project_name_for_workspace(&session.workspace);
         let project_path = project_path_for_workspace(&session.workspace);
-        for mut message in session.messages {
-            let matches = message
-                .content
-                .as_ref()
-                .is_some_and(|content| search_json_value_case_insensitive(content, &query_lower));
-            if matches {
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
+        // Stop decoding at the hit limit, including within one long session.
+        let _ = session.visit(|mut message| {
+            if filters.matches_message(&message)
+                && message.content.as_ref().is_some_and(|content| {
+                    search_json_value_case_insensitive(content, &query_lower)
+                })
+            {
                 message.project_name = Some(project_name.clone());
                 message.project_path = Some(project_path.clone());
                 results.push(message);
-                if results.len() >= limit {
-                    return results;
-                }
             }
+            results.len() < limit
+        });
+        if results.len() >= limit {
+            break;
         }
     }
 
@@ -247,56 +297,92 @@ pub(crate) fn search_from_root(root: &Path, query: &str, limit: usize) -> Vec<Cl
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// One conversation with a readable full transcript.
+/// Resolve project and title independently of the transcript. Discovery
+/// must not hold every session's full messages at once.
 struct CliSession {
     conversation_id: String,
     dir: PathBuf,
     workspace: String,
     summary: Option<String>,
-    messages: Vec<ClaudeMessage>,
+    fallback_ts: String,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct TranscriptMeta {
+    first: String,
+    last: String,
+    count: usize,
+    first_user: Option<String>,
+    has_tool_use: bool,
 }
 
 impl CliSession {
-    fn into_claude_session(self) -> ClaudeSession {
-        let first = self
-            .messages
-            .first()
-            .map(|m| m.timestamp.clone())
-            .unwrap_or_default();
-        let last = self
-            .messages
-            .last()
-            .map(|m| m.timestamp.clone())
-            .unwrap_or_default();
-        let has_tool_use = self.messages.iter().any(|message| {
-            message
-                .content
-                .as_ref()
-                .and_then(Value::as_array)
-                .is_some_and(|blocks| {
-                    blocks
-                        .iter()
-                        .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
-                })
-        });
+    fn visit(&self, visit: impl FnMut(ClaudeMessage) -> bool) -> io::Result<()> {
+        visit_transcript(
+            &self.dir,
+            &self.conversation_id,
+            || self.fallback_ts.clone(),
+            visit,
+        )
+    }
 
-        ClaudeSession {
+    fn metadata(&self, root: &Path) -> Option<TranscriptMeta> {
+        let path = transcript_path(&self.dir);
+        super::summary_cache::read(
+            PROVIDER_ID,
+            &path,
+            || super::message_source::Version::file(&path)?.optional(root.join(HISTORY_FILE)),
+            || {
+                let mut meta = TranscriptMeta::default();
+                let mut seen_user = false;
+                self.visit(|message| {
+                    if meta.count == 0 {
+                        meta.first.clone_from(&message.timestamp);
+                    }
+                    if !seen_user && message.message_type == "user" {
+                        seen_user = true;
+                        meta.first_user =
+                            user_text(&message).map(|s| truncate_chars(s, SUMMARY_MAX_CHARS));
+                    }
+                    meta.has_tool_use = meta.has_tool_use
+                        || message
+                            .content
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .is_some_and(|blocks| {
+                                blocks.iter().any(|b| {
+                                    b.get("type").and_then(Value::as_str) == Some("tool_use")
+                                })
+                            });
+                    meta.last = message.timestamp;
+                    meta.count += 1;
+                    true
+                })
+                .ok()?;
+                (meta.count > 0).then_some(meta)
+            },
+        )
+    }
+
+    fn into_claude_session(self, root: &Path) -> Option<ClaudeSession> {
+        let meta = self.metadata(root)?;
+        Some(ClaudeSession {
             session_id: self.conversation_id.clone(),
             actual_session_id: self.conversation_id,
             file_path: self.dir.to_string_lossy().to_string(),
             project_name: project_name_for_workspace(&self.workspace),
-            message_count: self.messages.len(),
-            first_message_time: first,
-            last_message_time: last.clone(),
-            last_modified: last,
-            has_tool_use,
+            message_count: meta.count,
+            first_message_time: meta.first,
+            last_message_time: meta.last.clone(),
+            last_modified: meta.last,
+            has_tool_use: meta.has_tool_use,
             has_errors: false,
-            summary: self.summary,
+            summary: self.summary.or(meta.first_user),
             is_renamed: false,
             provider: Some(PROVIDER_ID.to_string()),
             storage_type: Some("jsonl".to_string()),
             entrypoint: None,
-        }
+        })
     }
 }
 
@@ -312,30 +398,20 @@ struct IndexEntry {
 /// Parse the conversation index. Missing/unreadable index or malformed lines
 /// degrade to an empty/partial map (fallback grouping takes over).
 fn read_index(root: &Path) -> HashMap<String, IndexEntry> {
-    let path = root.join(HISTORY_FILE);
-    if is_symlink(&path) || !path.is_file() {
-        return HashMap::new();
-    }
-    let Ok(content) = fs::read_to_string(&path) else {
-        return HashMap::new();
-    };
-
     let mut index = HashMap::new();
-    for line in content.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(rec) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let Some(conversation_id) = rec.get("conversationId").and_then(Value::as_str) else {
-            continue;
-        };
-        index
-            .entry(conversation_id.to_string())
-            .or_insert_with(|| IndexEntry {
+    let Ok(file) = open_history_file(&root.join(HISTORY_FILE)) else {
+        return index;
+    };
+    let _ = visit_lines(file, |_, rec| {
+        if let Some(id) = rec.get("conversationId").and_then(Value::as_str) {
+            index.entry(id.to_owned()).or_insert_with(|| IndexEntry {
                 display: non_empty_str(rec.get("display")),
                 timestamp_ms: rec.get("timestamp").and_then(Value::as_u64),
                 workspace: non_empty_str(rec.get("workspace")),
             });
-    }
+        }
+        true
+    });
     index
 }
 
@@ -345,6 +421,11 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn has_linked_logs(session_dir: &Path) -> bool {
+    let generated = session_dir.join(".system_generated");
+    is_symlink(&generated) || is_symlink(&generated.join("logs"))
 }
 
 fn transcript_path(session_dir: &Path) -> PathBuf {
@@ -375,7 +456,7 @@ fn list_session_dirs(root: &Path) -> Vec<(String, PathBuf)> {
         }
         let dir = entry.path();
         let transcript = transcript_path(&dir);
-        if is_symlink(&transcript) || !transcript.is_file() {
+        if has_linked_logs(&dir) || is_symlink(&transcript) || !transcript.is_file() {
             continue;
         }
         sessions.push((entry.file_name().to_string_lossy().to_string(), dir));
@@ -385,15 +466,15 @@ fn list_session_dirs(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Join the on-disk sessions with the index; sessions the index cannot place
-/// fall into the `UNKNOWN_WORKSPACE` ("Antigravity CLI") bucket. Transcripts
-/// mapping to zero viewer messages are dropped.
+/// fall into the `UNKNOWN_WORKSPACE` ("Antigravity CLI") bucket. Defer loading
+/// the transcript until a caller actually needs it.
 fn collect_sessions(root: &Path) -> Vec<CliSession> {
     let index = read_index(root);
     let summaries = load_conversation_summaries_map(root);
 
     list_session_dirs(root)
         .into_iter()
-        .filter_map(|(conversation_id, dir)| {
+        .map(|(conversation_id, dir)| {
             let entry = index.get(&conversation_id);
             let summary_row = summaries.get(&conversation_id);
             let transcript = transcript_path(&dir);
@@ -403,25 +484,19 @@ fn collect_sessions(root: &Path) -> Vec<CliSession> {
                 .or_else(|| file_modified_iso(&transcript))
                 .unwrap_or_default();
 
-            let messages = parse_transcript(&transcript, &conversation_id, &fallback_ts);
-            if messages.is_empty() {
-                return None;
-            }
-
             let summary = entry
                 .and_then(|e| e.display.clone())
                 .or_else(|| summary_row.and_then(|m| m.title.clone()))
-                .or_else(|| first_user_text(&messages))
                 .map(|text| truncate_chars(&text, SUMMARY_MAX_CHARS));
             let workspace = workspace_for(entry, summary_row);
 
-            Some(CliSession {
+            CliSession {
                 conversation_id,
                 dir,
                 workspace,
                 summary,
-                messages,
-            })
+                fallback_ts,
+            }
         })
         .collect()
 }
@@ -437,7 +512,7 @@ fn workspace_for(entry: Option<&IndexEntry>, summary: Option<&ConversationSummar
         .unwrap_or_else(|| UNKNOWN_WORKSPACE.to_string())
 }
 
-fn project_name_for_workspace(workspace: &str) -> String {
+pub(crate) fn project_name_for_workspace(workspace: &str) -> String {
     if workspace == UNKNOWN_WORKSPACE {
         return FALLBACK_PROJECT_NAME.to_string();
     }
@@ -453,59 +528,57 @@ fn project_path_for_workspace(workspace: &str) -> String {
     format!("{SCHEME}{workspace}")
 }
 
-/// Parse `transcript_full.jsonl` into viewer messages
-/// ([`super::antigravity_transcript::StepReader`]: prompts, planner
-/// responses with their calls, and each call's result). Best-effort:
-/// unparseable lines and other step kinds are skipped — a partial transcript
-/// must never fail the whole session.
-fn parse_transcript(path: &Path, conversation_id: &str, fallback_ts: &str) -> Vec<ClaudeMessage> {
-    if is_symlink(path) || !path.is_file() {
-        return Vec::new();
-    }
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-
-    let mut reader = super::antigravity_transcript::StepReader::new(PROVIDER_ID, conversation_id);
-    let mut messages = Vec::new();
-    let mut last_ts = fallback_ts.to_string();
-
-    for (line_idx, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+/// Decode one complete record at a time. An interrupted UTF-8 write must
+/// not discard previous steps or change physical line numbers used as ids.
+fn visit_lines(file: fs::File, mut visit: impl FnMut(u64, &Value) -> bool) -> io::Result<()> {
+    let mut file = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut index = 0;
+    while file.read_until(b'\n', &mut buf)? != 0 {
+        if let Ok(record) = serde_json::from_slice::<Value>(&buf) {
+            if !visit(index, &record) {
+                break;
+            }
         }
-        let Ok(rec) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+        index += 1;
+        buf.clear();
+    }
+    Ok(())
+}
+
+fn visit_transcript(
+    dir: &Path,
+    conversation_id: &str,
+    fallback: impl FnOnce() -> String,
+    mut visit: impl FnMut(ClaudeMessage) -> bool,
+) -> io::Result<()> {
+    let mut reader = super::antigravity_transcript::StepReader::new(PROVIDER_ID, conversation_id);
+    let fallback = std::cell::LazyCell::new(fallback);
+    let mut last_ts = None;
+    let (file, _) =
+        open_session_file(&transcript_path(dir), &dir.canonicalize()?).map_err(io::Error::other)?;
+    visit_lines(file, |index, rec| {
         if let Some(ts) = rec
             .get("created_at")
             .and_then(Value::as_str)
             .and_then(parse_iso)
         {
-            last_ts = ts;
+            last_ts = Some(ts);
         }
-        if let Some(message) = reader.step(&rec, line_idx as u64, &last_ts) {
-            messages.push(message);
-        }
-    }
-
-    messages
+        let timestamp = last_ts.as_deref().unwrap_or_else(|| fallback.as_str());
+        reader.step(rec, index, timestamp).is_none_or(&mut visit)
+    })
 }
 
-fn first_user_text(messages: &[ClaudeMessage]) -> Option<String> {
-    messages
+fn user_text(message: &ClaudeMessage) -> Option<&str> {
+    message
+        .content
+        .as_ref()?
+        .as_array()?
         .iter()
-        .find(|message| message.message_type == "user")
-        .and_then(|message| message.content.as_ref())
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find_map(|block| block.get("text").and_then(Value::as_str))
-        })
+        .find_map(|block| block.get("text").and_then(Value::as_str))
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -549,13 +622,16 @@ fn validate_session_dir(root: &Path, session_path: &str) -> Result<PathBuf, Stri
     }
 
     let brain_root = root.join(BRAIN_DIR);
+    if is_symlink(root) || is_symlink(&brain_root) || has_linked_logs(session_dir) {
+        return Err("Antigravity CLI log path contains a symlink".into());
+    }
     let canonical_root = brain_root
         .canonicalize()
         .map_err(|e| format!("Failed to resolve Antigravity CLI brain root: {e}"))?;
     let canonical_session = session_dir
         .canonicalize()
         .map_err(|e| format!("Failed to resolve Antigravity CLI session path: {e}"))?;
-    if !canonical_session.starts_with(&canonical_root) {
+    if canonical_session.parent() != Some(canonical_root.as_path()) {
         return Err("Antigravity CLI session path is outside the brain directory".to_string());
     }
 
@@ -585,6 +661,52 @@ mod tests {
         fs::create_dir_all(&logs).expect("create transcript dir");
         fs::write(logs.join("transcript_full.jsonl"), lines.join("\n")).expect("write transcript");
         dir
+    }
+
+    #[test]
+    fn agy_incomplete_utf8_tail_keeps_completed_messages_and_workspace() {
+        let temp = TempDir::new().unwrap();
+        let root = cli_root(&temp);
+        let history =
+            br#"{"conversationId":"ok","workspace":"/work/demo","timestamp":1743422400000}"#;
+        let tail = b"\n{\"content\":\"\xea\xb0";
+        fs::write(root.join(HISTORY_FILE), [history.as_slice(), tail].concat()).unwrap();
+        let dir = write_transcript(&root, "ok", &[]);
+        let prompt = br#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"read me"}"#;
+        let reply = br#"{"source":"MODEL","type":"PLANNER_RESPONSE","content":"answer","created_at":"2026-10-16T09:00:00Z"}"#;
+        fs::write(
+            transcript_path(&dir),
+            [prompt.as_slice(), tail, b"\n", reply, tail].concat(),
+        )
+        .unwrap();
+        let messages = load_messages_from_root(&root, &dir.to_string_lossy()).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].timestamp,
+            super::super::antigravity::ms_to_rfc3339(1_743_422_400_000)
+        );
+        assert_eq!(messages[1].uuid, "ok-line-2");
+        let sessions = load_sessions_from_root(&root, "/work/demo");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].summary.as_deref(), Some("read me"));
+        assert_eq!(sessions[0].message_count, messages.len());
+        assert_eq!(sessions[0].last_message_time, messages[1].timestamp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_ignores_transcripts_outside_the_session_on_every_read_path() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().unwrap();
+        let root = cli_root(&temp);
+        let dir = write_transcript(&root, "session", &documented_transcript());
+        let outside = temp.path().join("detached");
+        fs::rename(dir.join(".system_generated"), &outside).unwrap();
+        symlink(&outside, dir.join(".system_generated")).unwrap();
+        assert!(scan_projects_from_root(&root).is_empty());
+        assert!(load_sessions_from_root(&root, UNKNOWN_WORKSPACE).is_empty());
+        assert!(load_messages_from_root(&root, &dir.to_string_lossy()).is_err());
+        assert!(search_from_root(&root, "parser", 1, &SearchFilters::unrestricted()).is_empty());
     }
 
     /// The documented step shapes, all in one transcript:
@@ -868,13 +990,13 @@ mod tests {
         let root = cli_root(&temp);
         write_fixture(&root);
 
-        let results = search_from_root(&root, "parser", 10);
+        let results = search_from_root(&root, "parser", 10, &SearchFilters::unrestricted());
         // The prompt, and the search call's query.
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.session_id == "conv-aaa"));
         assert_eq!(results[0].project_name.as_deref(), Some("proj-a"));
 
-        let limited = search_from_root(&root, "e", 2);
+        let limited = search_from_root(&root, "e", 2, &SearchFilters::unrestricted());
         assert_eq!(limited.len(), 2, "limit respected");
     }
 
@@ -910,7 +1032,7 @@ mod tests {
             }
         }
 
-        let results = search_from_root(&root, "needle", 10);
+        let results = search_from_root(&root, "needle", 10, &SearchFilters::unrestricted());
         assert_eq!(results.len(), 2);
         for hit in &results {
             let expected = session_project

@@ -8,7 +8,7 @@ import { useScrollNavigation } from "@/components/MessageViewer/hooks/useScrollN
 const initialUuids = Array.from({ length: 200 }, (_, i) => `uuid-${i + 1}`);
 const latestUuids = [...initialUuids.slice(1), "uuid-201"];
 
-function mount() {
+function mount(initialDelay = 500, allRowsMounted = false) {
   const viewport = document.createElement("div");
   Object.defineProperties(viewport, {
     scrollHeight: { value: 2000 },
@@ -21,25 +21,29 @@ function mount() {
     current: { osInstance: () => ({ elements: () => ({ viewport }) }) },
   } as unknown as RefObject<OverlayScrollbarsComponentRef | null>;
   const defaults = {
-    messageUuids: initialUuids,
+    hasNewerMessages: false,
+    onNearBottomChange: vi.fn(),
+    messageUuids: allRowsMounted ? initialUuids.slice(0, 10) : initialUuids,
     messageUpdateKind: "tail-refresh" as "replace" | "prepend" | "tail-refresh",
-    messagesLength: 124,
+    messagesLength: allRowsMounted ? 10 : 124,
+    allRowsMounted,
     selectedSessionId: "session-a",
     targetMessageUuid: null as string | null,
+    currentMatch: null as { messageUuid: string; matchIndex: number } | null,
   };
   const hook = renderHook((props: typeof defaults) => useScrollNavigation({
     ...props,
     scrollContainerRef,
-    currentMatchUuid: null,
-    currentMatchIndex: -1,
     isLoading: false,
     virtualizer,
     scrollElementReady: true,
   }), { initialProps: defaults });
-  act(() => vi.advanceTimersByTime(500));
+  act(() => vi.advanceTimersByTime(initialDelay));
+  const initialScrolls = [...scrollToIndex.mock.calls];
   scrollToIndex.mockClear();
   return {
-    ...hook, viewport, scrollToIndex,
+    initialScrolls,
+    ...hook, viewport, scrollToIndex, onNearBottomChange: defaults.onNearBottomChange,
     update: (props: Partial<typeof defaults>) => {
       hook.rerender({ ...defaults, ...props });
       act(() => vi.advanceTimersByTime(500));
@@ -50,6 +54,68 @@ function mount() {
 describe("useScrollNavigation — source tail vs prepend", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it("can reveal the measured end immediately when every row is already mounted", () => {
+    const h = mount(0, true);
+    expect(h.initialScrolls).toEqual([[9, { align: "end" }]]);
+    expect(h.result.current.scrollReadyForSessionId).toBe("session-a");
+  });
+
+  it("positions an open transcript when the viewport becomes ready", () => {
+    const h = mount(0);
+    expect(h.initialScrolls).toEqual([[123, { align: "end" }]]);
+    expect(h.result.current.scrollReadyForSessionId).toBeNull();
+    act(() => vi.advanceTimersToNextFrame());
+    expect(h.result.current.scrollReadyForSessionId).toBe("session-a");
+  });
+
+  it.each([0, 40, 95])(
+    "stops the initial end scroll when a search takes over after %i ms",
+    (delay) => {
+      const h = mount(delay);
+      // When the end is requested, during the first measurement,
+      // and during a correction. A bottom echo here requests newer pages.
+      h.viewport.scrollTop = 620;
+      h.update({
+        currentMatch: { messageUuid: "uuid-50", matchIndex: 0 },
+        messageUpdateKind: "replace",
+      });
+      expect(h.scrollToIndex).not.toHaveBeenCalled();
+      expect(h.viewport.scrollTop).toBe(620);
+    },
+  );
+
+  it("does not carry an end correction into a historical window or a restored tab", () => {
+    const h = mount(40);
+    h.viewport.scrollTop = 600;
+    h.update({ hasNewerMessages: true, messageUpdateKind: "replace" });
+    expect(h.viewport.scrollTop).toBe(600);
+    act(() => h.result.current.scrollToBottom());
+    h.viewport.scrollTop = 120;
+    h.update({ selectedSessionId: "session-b", targetMessageUuid: "uuid-82" });
+    expect(h.viewport.scrollTop).toBe(120);
+  });
+
+  it("keeps an explicit end jump available after cancelling automatic positioning", () => {
+    const h = mount(40);
+    h.update({ currentMatch: { messageUuid: "uuid-50", matchIndex: 0 } });
+    h.scrollToIndex.mockClear();
+    h.viewport.scrollTop = 100;
+    act(() => {
+      h.result.current.scrollToBottom();
+      vi.advanceTimersByTime(200);
+    });
+    expect(h.scrollToIndex).toHaveBeenCalledWith(123, { align: "end" });
+    expect(h.viewport.scrollTop).toBe(h.viewport.scrollHeight);
+  });
+
+  it("does not live-follow the end of a historical window", () => {
+    const h = mount();
+    h.update({ hasNewerMessages: true });
+    h.update({ hasNewerMessages: true, messageUuids: latestUuids });
+    expect(h.onNearBottomChange).toHaveBeenLastCalledWith(false);
+    expect(h.scrollToIndex).not.toHaveBeenCalled();
+  });
 
   it.each([125, 124, 123])(
     "follows a bounded latest-200 replacement with changed head and %i rendered rows",

@@ -296,7 +296,7 @@ fn is_scanned_dir_name(name: &str) -> bool {
 /// below a search dir, within the scan depth, and never inside a directory
 /// the scan skips. Both sides are canonicalised, so a symlink is judged by
 /// where it points.
-fn validate_history_file(path: &Path) -> Result<(), String> {
+pub(super) fn validate_history_file(path: &Path) -> Result<(), String> {
     if path.file_name().and_then(|n| n.to_str()) != Some(HISTORY_FILE) {
         return Err(format!("Invalid Aider history file: {}", path.display()));
     }
@@ -595,7 +595,7 @@ fn parse_messages(content: &str, session_id: &str, base_timestamp: &str) -> Vec<
         .collect()
 }
 
-fn parse_session_path(session_path: &str) -> Result<(&str, usize), String> {
+pub(super) fn parse_session_path(session_path: &str) -> Result<(&str, usize), String> {
     let path = session_path
         .strip_prefix("aider://")
         .unwrap_or(session_path);

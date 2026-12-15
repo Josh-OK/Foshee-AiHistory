@@ -1,17 +1,74 @@
-import { act, render, cleanup } from "@testing-library/react";
+import { act, render, renderHook, cleanup } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useMessageVirtualization } from "@/components/MessageViewer/hooks/useMessageVirtualization";
 import type { ClaudeMessage } from "@/types";
 
+it("bounds offscreen work for tall rows without trimming visible or short conversations", () => {
+  const { result } = renderHook(() => useMessageVirtualization({
+    messages: [],
+    agentTaskGroups: new Map(), agentTaskMemberUuids: new Set<string>(),
+    agentProgressGroups: new Map(), agentProgressMemberUuids: new Set<string>(),
+    taskOperationGroups: new Map(), taskOperationMemberUuids: new Set<string>(),
+    getScrollElement: () => null,
+  }));
+  const { rangeExtractor, overscan } = result.current.virtualizer.options;
+  const rows = (startIndex: number, endIndex: number, count = 200) =>
+    rangeExtractor({ startIndex, endIndex, count, overscan });
+  const span = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => i + from);
+
+  expect(rows(90, 91)).toEqual(span(86, 95));
+  expect(rows(0, 0)).toEqual(span(0, 4));
+  expect(rows(197, 199)).toEqual(span(191, 199));
+  expect(rows(199, 199)).toEqual(span(199 - overscan, 199));
+  expect(rows(20, 40)).toEqual(span(20 - overscan, 40 + overscan));
+  expect(rows(0, 1, 10)).toEqual(span(0, 9));
+});
+
+it("reuses the row index across search and inactive capture updates", () => {
+  const options = {
+    messages: Array.from({ length: 200 }, (_, i) => ({
+      uuid: `row-${i}`, type: "assistant", timestamp: "2026-02-02T00:00:00Z", content: "text",
+    })) as ClaudeMessage[],
+    agentTaskGroups: new Map(), agentTaskMemberUuids: new Set<string>(),
+    agentProgressGroups: new Map(), agentProgressMemberUuids: new Set<string>(),
+    taskOperationGroups: new Map(), taskOperationMemberUuids: new Set<string>(),
+    getScrollElement: () => null,
+  };
+  const { result, rerender } = renderHook(
+    ({ capture, hidden }: { capture: boolean; hidden?: string[] }) => useMessageVirtualization({
+      ...options,
+      isCaptureMode: capture,
+      hiddenMessageIds: hidden,
+      matchedUuids: new Set(["row-1"]),
+    }),
+    { initialProps: { capture: false, hidden: undefined as string[] | undefined } },
+  );
+  const first = result.current;
+  rerender({ capture: false, hidden: undefined });
+  expect(result.current.flattenedMessages).toBe(first.flattenedMessages);
+  const hidden = ["row-1"];
+  rerender({ capture: false, hidden });
+  expect(result.current.uuidToIndexMap).toBe(first.uuidToIndexMap);
+  expect(result.current.getScrollIndex).toBe(first.getScrollIndex);
+
+  rerender({ capture: true, hidden });
+  expect(result.current.flattenedMessages).not.toBe(first.flattenedMessages);
+  expect(result.current.uuidToIndexMap.has("row-1")).toBe(false);
+  rerender({ capture: false, hidden });
+  expect(result.current.uuidToIndexMap.has("row-1")).toBe(true);
+});
+
 // A browser delivers ResizeObserver after layout, before paint. The transcript
 // must consume those measurements before paint, not defer them to the next rAF.
 it.each([
-  ["initial", false], ["initial", true],
+  ["initial", false], ["initial", true], ["search", false],
   ["layout", false], ["ResizeObserver", false], ["layout", true],
 ] as const)("covers the entire viewport at the %s boundary (mixed/zero heights=%s)", (boundary, mixed) => {
   const errors = vi.spyOn(console, "error");
   const reads = new Map<HTMLElement, number>();
   const heightOf = (node: HTMLElement) => node.getAttribute("aria-hidden") === "true" ? 0 :
+    node.dataset.highlighted === "true" ? 115 :
     mixed ? 40 + (Number(node.dataset.index) % 3) * 13 : 52;
   const observers: { callback: ResizeObserverCallback; nodes: Set<Element> }[] = [];
   class Observer {
@@ -42,22 +99,40 @@ it.each([
     const height = heightOf(this);
     return { x: 0, y: top, top, bottom: top + height, left: 0, right: 1000, width: 1000, height, toJSON() {} };
   });
-  const messages = Array.from({ length: 200 }, (_, i) => ({
-    uuid: `measurement-${i}`, type: "assistant", timestamp: "2026-06-30T00:00:00Z",
+  const messages = Array.from({ length: 200 }, (_, i): ClaudeMessage => ({
+    uuid: `measurement-${i}`, sessionId: "measurement", type: "assistant", role: "assistant", timestamp: "2026-06-30T00:00:00Z",
     content: [{ type: "tool_use", id: `tool-${i}`, name: "Read", input: { file_path: "a".repeat(3000) } }],
-  })) as ClaudeMessage[];
+  }));
   const options = {
     messages, agentTaskGroups: new Map(), agentTaskMemberUuids: new Set<string>(),
     agentProgressGroups: new Map(), agentProgressMemberUuids: new Set<string>(),
     taskOperationGroups: new Map(), taskOperationMemberUuids: new Set<string>(),
     getScrollElement: () => scroller,
+    matchedUuids: new Set<string>(),
   };
   let current: ReturnType<typeof useMessageVirtualization>;
   function Harness() {
     current = useMessageVirtualization(options);
-    return <>{current.virtualRows.map(row => <div key={row.key} ref={current.virtualizer.measureElement} data-index={row.index} aria-hidden={mixed && row.index % 7 === 0 ? "true" : undefined} style={{ transform: `translateY(${row.start}px)` }} />)}</>;
+    return <>{current.virtualRows.map(row => <div key={row.key} ref={current.virtualizer.measureElement} data-index={row.index} data-highlighted={options.matchedUuids.has(String(row.key))} aria-hidden={mixed && row.index % 7 === 0 ? "true" : undefined} style={{ transform: `translateY(${row.start}px)` }} />)}</>;
   }
   const view = render(<Harness />, { container: scroller });
+  if (boundary === "search") {
+    // An existing row can switch between highlighted text and Markdown
+    // without remounting. Settle its new height before ResizeObserver runs.
+    const key = "measurement-0";
+    const node = current!.virtualizer.elementsCache.get(key)! as HTMLElement;
+    const other = current!.virtualizer.elementsCache.get("measurement-1")! as HTMLElement;
+    reads.clear();
+    for (const matched of [true, true, false]) {
+      options.matchedUuids = new Set(matched ? [key] : []);
+      view.rerender(<Harness />);
+      expect(current!.virtualizer.itemSizeCache.get(key)).toBe(matched ? 115 : 52);
+    }
+    expect(reads.get(node)).toBe(2);
+    expect(reads.has(other)).toBe(false);
+    expect(errors).not.toHaveBeenCalled();
+    return;
+  }
   if (boundary === "initial") {
     // First committed range must be usable without a scroll, RO delivery, or rAF.
     const boxes = [...scroller.querySelectorAll("[data-index]")]

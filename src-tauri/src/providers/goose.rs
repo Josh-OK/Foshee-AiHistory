@@ -14,6 +14,7 @@
 //! `{"type":"thinking",...}`); we map them to the viewer's Claude-style content
 //! blocks so the existing renderers light up.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::ProviderInfo;
 use crate::utils::{build_provider_message, ms_to_iso, search_json_value_case_insensitive};
@@ -58,7 +59,7 @@ fn candidate_db_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn get_db_path() -> Option<PathBuf> {
+pub(super) fn get_db_path() -> Option<PathBuf> {
     candidate_db_paths().into_iter().find(|p| p.is_file())
 }
 
@@ -96,7 +97,7 @@ pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
 }
 
 fn scan_in_conn(conn: &Connection) -> Result<Vec<ClaudeProject>, String> {
-    let schema = Schema::probe(conn);
+    let schema = Schema::probe(conn)?;
     // Counts cover only what the viewer lists: sub-agent/hidden sessions and
     // agent-only messages are excluded (see `Schema`).
     let mut stmt = conn
@@ -152,7 +153,7 @@ pub fn load_sessions(
 }
 
 fn load_sessions_conn(conn: &Connection, working_dir: &str) -> Result<Vec<ClaudeSession>, String> {
-    let schema = Schema::probe(conn);
+    let schema = Schema::probe(conn)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT s.id, s.name, s.description, s.created_at, s.updated_at, \
@@ -219,7 +220,7 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 }
 
 fn load_messages_conn(conn: &Connection, session_id: &str) -> Result<Vec<ClaudeMessage>, String> {
-    let schema = Schema::probe(conn);
+    let schema = Schema::probe(conn)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT id, role, content_json, created_timestamp, message_id, {} \
@@ -267,16 +268,29 @@ fn load_messages_conn(conn: &Connection, session_id: &str) -> Result<Vec<ClaudeM
 
 /// Search across all Goose messages.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    search_conn(&open_db()?, query, limit)
+    search_conn(&open_db()?, query, limit, filters)
 }
 
-fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+fn search_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let pattern = format!("%{query}%");
     let query_lower = query.to_lowercase();
-    let schema = Schema::probe(conn);
+    let schema = Schema::probe(conn)?;
 
     let mut stmt = conn
         .prepare(&format!(
@@ -324,6 +338,9 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
             message_id,
             metadata_json,
         ) = row;
+        if !filters.matches_session(&session_id) {
+            continue;
+        }
         let Some(mut msg) = build_message(
             &session_id,
             row_id,
@@ -347,6 +364,9 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
         let cwd = working_dir_key(working_dir);
         msg.project_name = Some(project_name_for(&cwd));
         msg.project_path = Some(project_path_for(&cwd));
+        if !filters.matches(&msg) {
+            continue;
+        }
         results.push(msg);
         if results.len() >= limit {
             break;
@@ -391,11 +411,13 @@ struct Schema {
 }
 
 impl Schema {
-    fn probe(conn: &Connection) -> Self {
-        Self {
-            message_metadata: has_column(conn, "messages", "metadata_json"),
-            session_type: has_column(conn, "sessions", "session_type"),
-        }
+    fn probe(conn: &Connection) -> Result<Self, String> {
+        // Missing columns are normal in older stores. A failed query is
+        // different: do not repeat the busy wait or assume every row is visible.
+        Ok(Self {
+            message_metadata: has_column(conn, "messages", "metadata_json")?,
+            session_type: has_column(conn, "sessions", "session_type")?,
+        })
     }
 
     /// The `metadata_json` select expression for the `messages` table/alias.
@@ -437,10 +459,10 @@ impl Schema {
     }
 }
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
     conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")
         .and_then(|mut stmt| stmt.exists([table, column]))
-        .unwrap_or(false)
+        .map_err(|e| e.to_string())
 }
 
 /// Whether a row's `metadata_json` marks it `userVisible:false`.
@@ -688,6 +710,13 @@ fn normalize_ts(ts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_store_only_waits_once() {
+        crate::providers::scan_report::assert_single_busy_wait(|conn| {
+            assert!(scan_in_conn(conn).is_err());
+        });
+    }
 
     const CWD: &str = "/home/user/demo";
     const VISIBLE: &str = r#"{"userVisible":true,"agentVisible":true}"#;
@@ -993,7 +1022,7 @@ mod tests {
     #[test]
     fn search_skips_agent_only_messages_and_sub_agent_sessions() {
         let conn = fixture_db();
-        let results = search_conn(&conn, "LOGIN", 10).unwrap();
+        let results = search_conn(&conn, "LOGIN", 10, &SearchFilters::unrestricted()).unwrap();
         let mut uuids: Vec<_> = results.iter().map(|m| m.uuid.as_str()).collect();
         uuids.sort_unstable();
         assert_eq!(
@@ -1002,10 +1031,16 @@ mod tests {
             "sub_agent and hidden sessions are not searched"
         );
         assert_eq!(results[0].project_name.as_deref(), Some("demo"));
-        assert!(search_conn(&conn, "turn-context", 10).unwrap().is_empty());
-        assert!(search_conn(&conn, "nonexistent-xyz", 10)
-            .unwrap()
-            .is_empty());
+        assert!(
+            search_conn(&conn, "turn-context", 10, &SearchFilters::unrestricted())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            search_conn(&conn, "nonexistent-xyz", 10, &SearchFilters::unrestricted())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Stores Goose has not migrated lack `metadata_json` and `session_type`.
@@ -1031,7 +1066,12 @@ mod tests {
         assert_eq!(scan_in_conn(&conn).unwrap()[0].message_count, 1);
         assert_eq!(load_sessions_conn(&conn, CWD).unwrap().len(), 1);
         assert_eq!(load_messages_conn(&conn, "s1").unwrap().len(), 1);
-        assert_eq!(search_conn(&conn, "hi", 10).unwrap().len(), 1);
+        assert_eq!(
+            search_conn(&conn, "hi", 10, &SearchFilters::unrestricted())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1080,7 +1120,7 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].actual_session_id, "s1");
 
-        let hits = search_conn(&conn, "hi", 10).unwrap();
+        let hits = search_conn(&conn, "hi", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].project_path.as_deref(), Some("goose://unknown"));
     }
@@ -1105,7 +1145,7 @@ mod tests {
         assert!(projects.iter().all(|p| p.name == "app"));
         assert_ne!(projects[0].path, projects[1].path);
 
-        let hits = search_conn(&conn, "needle", 10).unwrap();
+        let hits = search_conn(&conn, "needle", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         for hit in &hits {
             let project = projects
@@ -1147,7 +1187,7 @@ mod tests {
         let loaded_uuid = &loaded[1].uuid; // the NULL-message_id row
         assert!(loaded_uuid.starts_with("s1-"));
 
-        let found = search_conn(&conn, "NEEDLE", 10).unwrap();
+        let found = search_conn(&conn, "NEEDLE", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(&found[0].uuid, loaded_uuid, "load and search must agree");
     }

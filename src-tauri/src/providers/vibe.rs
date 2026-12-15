@@ -21,6 +21,7 @@
 //!     it is the fallback for sessions without a projection.
 
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{build_provider_message, is_symlink, search_json_value_case_insensitive};
 use chrono::{DateTime, Utc};
@@ -90,7 +91,7 @@ pub fn scan_projects_from_path(base_path: &str) -> Result<Vec<ClaudeProject>, St
             let agg = by_cwd.entry(cwd).or_default();
             agg.session_count += 1;
             agg.message_count += info.message_count;
-            agg.storage_type = Some(info.storage_type.to_string());
+            agg.storage_type = Some(info.storage_type);
             if info.last_modified > agg.last_modified {
                 agg.last_modified = info.last_modified;
             }
@@ -173,13 +174,44 @@ pub fn load_sessions_from_base_path(
             summary: info.summary,
             is_renamed: info.is_renamed,
             provider: Some(PROVIDER_ID.to_string()),
-            storage_type: Some(info.storage_type.to_string()),
+            storage_type: Some(info.storage_type),
             entrypoint: None,
         });
     }
 
     sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
     Ok(sessions)
+}
+
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    let dir = validate_session_dir(&get_base_path()?, session_path).ok()?;
+    store_version(&dir)
+}
+
+fn store_version(dir: &Path) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    if is_symlink(dir) {
+        return None;
+    }
+    let mut version = Version::file(dir.join(METADATA_FILE))?;
+    let chunks = dir.join(CHUNKS_DIR);
+    if !chunks.is_dir() {
+        return version.optional(dir.join(MESSAGES_FILE));
+    }
+    if is_symlink(&chunks) {
+        return None;
+    }
+    // Re-resolve the active generation. The lists and their order are inputs,
+    // even when a switch changes no chunk on disk.
+    let manifest = resolve_manifest_chunks(dir)?;
+    if !manifest.projection_intact {
+        return None;
+    }
+    version = version.optional(active_manifest(dir)?)?;
+    for hash in manifest.checkpoint.iter().chain(&manifest.projection) {
+        version = version.optional(chunks.join(format!("{hash}.json")))?;
+    }
+    Some(version)
 }
 
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
@@ -193,6 +225,20 @@ pub fn load_messages_from_base_path(
     base_path: &str,
     session_path: &str,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    read_messages(base_path, session_path).map(|(messages, _)| messages)
+}
+
+/// Legacy images can refer to snapshots created or removed independently of
+/// the transcript. A missing image also prevents reuse of its rendered rows.
+pub(crate) fn load_for_window(session_path: &str) -> Result<(Vec<ClaudeMessage>, bool), String> {
+    let base = get_base_path().ok_or("Vibe base path not found")?;
+    read_messages(&base, session_path)
+}
+
+fn read_messages(
+    base_path: &str,
+    session_path: &str,
+) -> Result<(Vec<ClaudeMessage>, bool), String> {
     let session_dir = validate_session_dir(base_path, session_path)?;
     let metadata = read_json_file(&session_dir.join(METADATA_FILE))?;
     let session_id = metadata
@@ -210,7 +256,7 @@ pub fn load_messages_from_base_path(
     // Unified session store: the projection (or, without one, the checkpoint).
     if session_dir.join(CHUNKS_DIR).is_dir() {
         let entries = load_store_entries(&session_dir);
-        return Ok(build_conversation(&entries, &session_id, &timestamp));
+        return Ok((build_conversation(&entries, &session_id, &timestamp), true));
     }
 
     // Legacy transcript: one OpenAI-style message per line.
@@ -218,7 +264,12 @@ pub fn load_messages_from_base_path(
     let mut messages = Vec::new();
     let mut counter = 0u64;
 
+    let mut reusable = true;
     for value in values {
+        reusable &= value
+            .get("images")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
         let role = value.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "system" {
             continue;
@@ -235,12 +286,20 @@ pub fn load_messages_from_base_path(
         }
     }
 
-    Ok(messages)
+    Ok((messages, reusable))
 }
 
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base = get_base_path().ok_or("Vibe base path not found")?;
-    search_from_base_path(&base, query, limit)
+    search_filtered(&base, query, limit, filters)
 }
 
 pub fn search_from_base_path(
@@ -248,12 +307,27 @@ pub fn search_from_base_path(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    search_filtered(base_path, query, limit, &SearchFilters::unrestricted())
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
     for project in scan_projects_from_path(base_path)? {
+        if !filters.matches_project(Some(&project.path), Some(&project.name)) {
+            continue;
+        }
         for session in load_sessions_from_base_path(base_path, &project.path, false)? {
             for mut message in load_messages_from_base_path(base_path, &session.file_path)? {
+                if !filters.matches_message(&message) {
+                    continue;
+                }
                 if let Some(content) = &message.content {
                     if search_json_value_case_insensitive(content, &query_lower) {
                         message.project_name = Some(project.name.clone());
@@ -430,9 +504,8 @@ struct ManifestChunks {
     projection_intact: bool,
 }
 
-/// Resolve the ordered chunk hashes of the latest generation. `None` when no
-/// manifest is readable or it lists no chunks at all.
-fn resolve_manifest_chunks(session_dir: &Path) -> Option<ManifestChunks> {
+/// Resolve the manifest of the current generation or the most recent fallback.
+fn active_manifest(session_dir: &Path) -> Option<PathBuf> {
     let generations = session_dir.join(GENERATIONS_DIR);
     if is_symlink(&generations) {
         return None;
@@ -444,7 +517,11 @@ fn resolve_manifest_chunks(session_dir: &Path) -> Option<ManifestChunks> {
             !is_symlink(&dir) && dir.join(MANIFEST_FILE).is_file()
         })
         .or_else(|| latest_generation(&generations))?;
-    let manifest = read_json_file(&generations.join(&generation).join(MANIFEST_FILE)).ok()?;
+    Some(generations.join(generation).join(MANIFEST_FILE))
+}
+
+fn resolve_manifest_chunks(session_dir: &Path) -> Option<ManifestChunks> {
+    let manifest = read_json_file(&active_manifest(session_dir)?).ok()?;
     let (checkpoint, _) = manifest_chunk_hashes(&manifest, "checkpoint");
     let (projection, projection_intact) = manifest_chunk_hashes(&manifest, PROJECTION_SECTION);
     let chunks = ManifestChunks {
@@ -1101,7 +1178,7 @@ struct ProjectAccumulator {
 }
 
 /// One discovered Vibe session, before it becomes a `ClaudeSession`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SessionInfo {
     session_id: String,
     cwd: Option<String>,
@@ -1112,7 +1189,7 @@ struct SessionInfo {
     has_tool_use: bool,
     summary: Option<String>,
     is_renamed: bool,
-    storage_type: &'static str,
+    storage_type: String,
 }
 
 /// Summary facts extracted from a session's history.
@@ -1125,6 +1202,15 @@ struct HistorySummary {
 
 /// Read one session directory's metadata and history summary.
 fn extract_session_info(session_dir: &Path) -> Option<SessionInfo> {
+    super::summary_cache::read(
+        PROVIDER_ID,
+        session_dir,
+        || store_version(session_dir),
+        || read_session_info(session_dir),
+    )
+}
+
+fn read_session_info(session_dir: &Path) -> Option<SessionInfo> {
     if is_symlink(session_dir) || !session_dir.is_dir() {
         return None;
     }
@@ -1204,7 +1290,7 @@ fn extract_session_info(session_dir: &Path) -> Option<SessionInfo> {
         has_tool_use: summary.has_tool_use,
         summary: title.or(summary.first_user_text),
         is_renamed,
-        storage_type,
+        storage_type: storage_type.to_owned(),
     })
 }
 
@@ -1768,6 +1854,34 @@ mod tests {
         .expect("write manifest");
 
         (cwd.to_string(), session_dir.to_string_lossy().to_string())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_legacy_image_can_appear_after_a_page_was_loaded() {
+        use crate::commands::multi_provider::window;
+        let home = crate::test_utils::SandboxHome::new();
+        let (_cwd, dir) = write_fixture(&home.path().join(".vibe"));
+        let dir_path = Path::new(&dir);
+        let record = json!({
+            "role": "user",
+            "content": "view this",
+            "message_id": "snapshot",
+            "images": [{"path": "image.png"}]
+        });
+        fs::write(dir_path.join(MESSAGES_FILE), record.to_string()).unwrap();
+        let read = || {
+            window::messages(PROVIDER_ID, &dir, 0).unwrap().messages[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .to_string()
+        };
+        assert!(!read().contains("base64"));
+        fs::write(dir_path.join("image.png"), b"hello").unwrap();
+        assert!(read().contains("base64"));
+        fs::remove_file(dir_path.join("image.png")).unwrap();
+        assert!(!read().contains("base64"));
     }
 
     #[test]

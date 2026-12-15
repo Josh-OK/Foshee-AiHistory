@@ -39,6 +39,7 @@ import {
 import {
   type ProjectTokenStatsPaginationState,
   createInitialPaginationWithCount,
+  hasUnloadedMessages,
   canLoadMore,
   getNextOffset,
 } from "../../utils/pagination";
@@ -65,7 +66,7 @@ import {
 export type ProjectTokenStatsPagination = ProjectTokenStatsPaginationState;
 
 /** The operation that committed the current source-message window. */
-export type MessageUpdateKind = "replace" | "prepend" | "tail-refresh";
+export type MessageUpdateKind = "replace" | "prepend" | "append" | "tail-refresh";
 
 export interface MessageSliceState {
   messages: ClaudeMessage[];
@@ -153,6 +154,8 @@ export interface MessageSliceActions {
   reloadCurrent: (reason: ReloadReason, fresh?: ClaudeSession) => Promise<void>;
   /** Load the next (older) page of the current session and prepend it. */
   loadMoreMessages: () => Promise<void>;
+  /** Append the next newer page, or jump directly to the latest messages. */
+  loadNewerMessages: (toLatest?: boolean) => Promise<void>;
   /**
    * Make sure the message with `uuid` is inside the loaded window, extending
    * it backwards if needed. Resolves to whether the message is now present.
@@ -355,9 +358,10 @@ export const createMessageSlice: StateCreator<
   // (fetch, forks, choices), which the search index keys on.
   const shownFullSession = createShownPathFilter();
 
-  // Serializes older-page loads (button, near-top autoload, ensureMessageLoaded)
+  // Serializes page loads (buttons, autoload and direct jumps)
   // so concurrent callers can't fetch the same offset twice.
-  let loadOlderChain: Promise<void> = Promise.resolve();
+  let pageChain: Promise<void> = Promise.resolve();
+  let latestLookup = 0;
 
   // Incremented at the start of every selectSession. Guards two races the
   // file_path check alone cannot: (a) two overlapping in-place reloads of the
@@ -396,7 +400,7 @@ export const createMessageSlice: StateCreator<
     });
 
   /**
-   * Fetch a window of at least `span` messages from the newest end, issuing
+   * Fetch a contiguous window of the requested size, issuing
    * as many page requests as needed (the backend clamps a single request at
    * 500). Returns messages in chronological order.
    */
@@ -404,15 +408,18 @@ export const createMessageSlice: StateCreator<
     provider: string,
     sessionPath: string,
     span: number,
-    excludeSidechain: boolean
+    excludeSidechain: boolean,
+    startOffset = 0,
+    reuse?: { id: string; messages: ClaudeMessage[]; totalCount: number },
   ): Promise<{ messages: ClaudeMessage[]; page: Omit<MessagePage, "messages"> }> => {
-    const accumulated: ClaudeMessage[] = [];
-    let offset = 0;
+    const chunks: ClaudeMessage[][] = [];
+    let revision: MessagePage["revision"];
+    let offset = startOffset;
     let totalCount = 0;
     let hasMore = false;
 
     for (;;) {
-      const remaining = span - offset;
+      const remaining = span - (offset - startOffset);
       if (remaining <= 0) break;
       const page = await fetchMessagePage(
         provider,
@@ -421,10 +428,38 @@ export const createMessageSlice: StateCreator<
         Math.min(remaining, 500),
         excludeSidechain
       );
-      accumulated.unshift(...page.messages);
+      if (offset === startOffset) {
+        revision = page.revision;
+        if (reuse && revision) {
+          const added = page.total_count - reuse.totalCount;
+          const unchanged = revision.id === reuse.id && added === 0;
+          // Only splice by index for one-to-one windows: a merge, an
+          // invisible system row or a malformed line breaks that mapping.
+          // Otherwise keep fetching the original window, reusing page one.
+          const canSplice = revision.appended_to === reuse.id && added >= 0 &&
+            added < page.next_offset && reuse.messages.length === span &&
+            page.messages.length === page.next_offset;
+          if (unchanged || canSplice) {
+            const messages = unchanged ? reuse.messages : [
+              ...reuse.messages.slice(added, span + added - page.next_offset),
+              ...page.messages,
+            ];
+            return {
+              messages,
+              page: {
+                revision, next_offset: span, total_count: page.total_count,
+                has_more: span < page.total_count,
+              },
+            };
+          }
+        }
+      } else if (page.revision?.id !== revision?.id) {
+        revision = undefined;
+      }
+      chunks.push(page.messages);
       totalCount = page.total_count;
       hasMore = page.has_more;
-      if (!page.has_more || page.next_offset === offset) {
+      if (!page.has_more || page.next_offset <= offset) {
         offset = page.next_offset;
         break;
       }
@@ -432,124 +467,163 @@ export const createMessageSlice: StateCreator<
     }
 
     return {
-      messages: accumulated,
-      page: { total_count: totalCount, has_more: hasMore, next_offset: offset },
+      messages: chunks.length === 1 ? chunks[0]! : chunks.reverse().flat(),
+      page: { revision, total_count: totalCount, has_more: hasMore, next_offset: offset },
     };
   };
 
-  /**
-   * Load one older page (chat-style prepend) for the current session.
-   * Serialized through `loadOlderChain`; stale responses are dropped when the
-   * user navigated away mid-flight. Duplicate uuids (window overlap after the
-   * live session file grew) are dropped on prepend.
-   */
-  const loadOlderPage = (limit: number): Promise<void> => {
-    // Capture the target at QUEUE time: a run executing after the user
-    // navigated away must not silently page the newly selected session.
+  type PageRequest =
+    | { kind: "older"; limit: number }
+    | { kind: "newer" | "latest" }
+    | { kind: "target"; offset: number; uuid: string; owns: () => boolean };
+
+  // A direct jump replaces the contiguous window. Adjacent pages extend
+  // it on either side. All three use the backend's pre-merge cursor.
+  const loadPage = (request: PageRequest, alreadyQueued = false): Promise<void> => {
     const queuedSession = get().selectedSession;
     const queuedEpoch = sessionLoadEpoch;
-    // Owned from queue time: the session it was queued for, while no newer
-    // load of it (`selectSession`) has started.
     const owner = ownWork(get, {
       context: { sessionPath: queuedSession?.file_path ?? null },
       isLatest: () => queuedEpoch === sessionLoadEpoch,
     });
+    const current = () => owner.ownsData() && (request.kind !== "target" || request.owns());
 
     const run = async (): Promise<void> => {
-      const session = get().selectedSession;
-      if (!queuedSession || !owner.ownsData()) return;
+      if (!queuedSession || !current()) return;
       const { pagination } = get();
-      if (!session || !pagination.hasMore || pagination.isLoadingMore) return;
+      const newer = pagination.newerOffset ?? 0;
+      if (pagination.isLoadingMore) return;
+      if (request.kind === "older" && !pagination.hasMore) return;
+      if ((request.kind === "newer" || request.kind === "latest") && !newer) return;
+      const { file_path: sessionPath, provider = "claude" } = queuedSession;
+      const exclude = shouldExcludeSidechain(get().parentSessionStack.length > 0);
 
-      const sessionPath = session.file_path;
-      const provider = session.provider ?? "claude";
-      const inSubagent = get().parentSessionStack.length > 0;
+      let offset = 0;
+      let limit = MESSAGE_PAGE_SIZE;
+      if (request.kind === "older") {
+        offset = pagination.currentOffset;
+        limit = request.limit;
+      } else if (request.kind === "newer") {
+        limit = Math.min(newer, limit);
+        offset = newer - limit;
+      } else if (request.kind === "target") {
+        offset = Math.max(0, Math.min(
+          request.offset - Math.floor(limit / 2),
+          Math.max(pagination.totalCount, request.offset + 1) - limit,
+        ));
+      }
 
       set({ pagination: { ...pagination, isLoadingMore: true } });
       try {
-        const page = await fetchMessagePage(
-          provider,
-          sessionPath,
-          pagination.currentOffset,
-          limit,
-          shouldExcludeSidechain(inSubagent)
-        );
+        // A jump after a write needs fresh branches, search and export too.
+        // Combine it with the pending reload before returning to the live tail.
+        const finishJump = request.kind === "latest"
+          ? get().captureDeferredRefresh?.(sessionPath) : undefined;
+        if (finishJump) {
+          const active = get().selectedSession;
+          if (!active || !current()) return;
+          await selectSession(active, { history: "none", reloadReason: "watcher" }, finishJump);
+          return;
+        }
+        let page = await fetchMessagePage(provider, sessionPath, offset, limit, exclude);
+        if (!current()) return;
+        if (request.kind === "target" || request.kind === "latest") {
+          const messages = applySystemMessageFilter(page.messages);
+          // A merged tool result or a stale lookup is not a valid landing
+          // place. Keep the old window and let the caller report a miss.
+          if (request.kind === "target" && !messages.some((m) => m.uuid === request.uuid)) return;
+          set({
+            messages,
+            messageUpdateKind: "replace",
+            pagination: {
+              ...(offset ? { newerOffset: offset } : {}),
+              ...(page.revision ? { revisionId: page.revision.id } : {}),
+              currentOffset: page.next_offset,
+              pageSize: MESSAGE_PAGE_SIZE,
+              totalCount: page.total_count,
+              hasMore: page.has_more,
+              isLoadingMore: false,
+            },
+          });
+          void get().loadSubagents(sessionPath, page.messages);
+          return;
+        }
 
-        // Stale guard: user switched sessions (or reloaded in place) while
-        // this page was in flight.
-        if (!owner.ownsData()) return;
-
+        // An append shifts both cursors, including a previously live tail.
+        // Keep the old window contiguous and the new suffix reachable.
+        const shift = page.total_count - pagination.totalCount;
+        if (shift < 0) {
+          void get().reloadCurrent("watcher");
+          return;
+        }
+        if (shift > 0) {
+          offset += shift;
+          page = await fetchMessagePage(provider, sessionPath, offset, limit, exclude);
+          if (!current()) return;
+          if (page.total_count !== pagination.totalCount + shift) return;
+        }
+        const older = request.kind === "older";
+        if (!older && page.next_offset !== newer + shift) return;
+        const nextStart = older ? newer + shift : offset;
         const existing = get().messages;
         const known = new Set(existing.map((m) => m.uuid));
         const loaded = page.messages.filter((m) => !known.has(m.uuid));
-
         set({
-          messages: loaded.length > 0 ? applySystemMessageFilter([...loaded, ...existing]) : existing,
-          messageUpdateKind: "prepend",
+          messages: loaded.length
+            ? applySystemMessageFilter(older ? [...loaded, ...existing] : [...existing, ...loaded])
+            : existing,
+          messageUpdateKind: older ? "prepend" : "append",
           pagination: {
-            currentOffset: page.next_offset,
+            ...(nextStart ? { newerOffset: nextStart } : {}),
+            ...(page.revision && page.revision.id === pagination.revisionId
+              ? { revisionId: page.revision.id } : {}),
+            currentOffset: older ? page.next_offset : pagination.currentOffset + shift,
             pageSize: MESSAGE_PAGE_SIZE,
             totalCount: page.total_count,
-            hasMore: page.has_more,
+            hasMore: older ? page.has_more : pagination.hasMore,
             isLoadingMore: false,
           },
         });
       } catch (error) {
-        console.error("Failed to load earlier messages:", error);
-        if (owner.ownsFeedback()) {
-          const message = error instanceof Error ? error.message : String(error);
-          toast.error(`Failed to load earlier messages: ${message}`);
+        console.error("Failed to load message page:", error);
+        if (current() && owner.ownsFeedback()) {
+          toast.error(i18n.t("common.error.unexpected"));
         }
       } finally {
-        // Ours to stop unless a newer load of the session replaced the
-        // window (and with it this flag).
         if (owner.ownsSpinner() && get().pagination.isLoadingMore) {
           set({ pagination: { ...get().pagination, isLoadingMore: false } });
         }
       }
     };
 
-    const next = loadOlderChain.then(run, run);
-    loadOlderChain = next.catch(() => undefined);
+    // Branch backfill within a queued jump is part of that same operation.
+    // Waiting on the chain here would make the jump wait for itself.
+    if (alreadyQueued) return run();
+    const next = pageChain.then(run, run);
+    pageChain = next.catch(() => undefined);
     return next;
   };
+
+  const loadOlderPage = (limit: number) => loadPage({ kind: "older", limit });
 
   /**
    * Page back while the loaded window holds nothing on the shown branch
    * path (#782): the path can start before the newest page, e.g. a search
    * hit or a recorded resume leaf in an older alternative.
    */
-  const pageBackToShownPath = async (owns: () => boolean): Promise<void> => {
+  const pageBackToShownPath = async (owns: () => boolean, alreadyQueued: boolean): Promise<void> => {
     while (owns() && get().pagination.hasMore && selectDisplayedMessages(get()).length === 0) {
       const before = get().pagination.currentOffset;
-      await loadOlderPage(MESSAGE_PAGE_SIZE);
+      await loadPage({ kind: "older", limit: MESSAGE_PAGE_SIZE }, alreadyQueued);
       if (get().pagination.currentOffset === before) break;
     }
   };
 
-  return {
-    ...initialMessageState,
-
-  reloadCurrent: async (reason, fresh) => {
-    const current = get().selectedSession;
-    if (!current) return;
-    // Restoring only fills a conversation that came back empty; one that
-    // still holds its messages is already current, and one whose load is
-    // still in flight is about to be (a second load would supersede it and
-    // fetch the same window again).
-    if (
-      reason === "restore" &&
-      (get().messages.length > 0 || get().isLoadingMessages)
-    ) {
-      return;
-    }
-    const target = fresh?.file_path === current.file_path ? fresh : current;
-    // Same file, so `selectSession` takes its in-place path; "none" because a
-    // reload is not a WebUI history step.
-    await get().selectSession(target, { history: "none", reloadReason: reason });
-  },
-
-  selectSession: async (session: ClaudeSession, options) => {
+  const selectSession = async (
+    session: ClaudeSession,
+    options?: SelectSessionOptions,
+    finishJump?: () => void,
+  ) => {
     // In-place reloads share a file_path, so the path guard alone cannot drop
     // a stale overlapping reload (e.g. two quick filter toggles) — the epoch
     // does. Captured before any await.
@@ -688,23 +762,35 @@ export const createMessageSlice: StateCreator<
       const sessionPath = session.file_path;
       const start = performance.now();
 
-      // Window span: initial open loads the newest page; an in-place reload
-      // (filter toggle, watcher refresh) preserves the window the user has
-      // already paged in so their scroll position's content doesn't vanish.
-      const span = isInPlaceReload
-        ? Math.max(MESSAGE_PAGE_SIZE, get().pagination.currentOffset)
+      const preserveWindow = isInPlaceReload && !finishJump;
+      const previousStart = preserveWindow ? ownedPagination.newerOffset ?? 0 : 0;
+      const span = preserveWindow
+        ? Math.max(MESSAGE_PAGE_SIZE, ownedPagination.currentOffset - previousStart)
         : MESSAGE_PAGE_SIZE;
-
-      // Sidechain filtering happens server-side at classification stage —
-      // subagent 세션은 모든 메시지가 isSidechain=true이므로 필터 우회.
+      const exclude = shouldExcludeSidechain(shouldTreatAsSubagent);
+      let newerOffset = previousStart;
+      const loadWindow = async () => {
+        // Preserve the same part of a distant conversation even when a
+        // filter or an append shifts its offsets from the newest end.
+        const anchor = previousStart ? get().messages[Math.floor(get().messages.length / 2)] : null;
+        if (anchor) {
+          const position = await api<number | null>("get_provider_message_offset", {
+            provider, sessionPath, messageUuid: anchor.uuid, excludeSidechain: exclude,
+          });
+          // A rotation, truncation or filter can remove the anchor.
+          // Its old cursor could now be past the first available row.
+          newerOffset = position == null
+            ? 0
+            : Math.max(0, position - Math.floor((span - 1) / 2));
+        }
+        const reuse = options?.reloadReason === "watcher" && !previousStart && span > 500 &&
+          ownedPagination.revisionId
+          ? { id: ownedPagination.revisionId, messages: get().messages, totalCount: ownedPagination.totalCount }
+          : undefined;
+        return fetchWindow(provider, sessionPath, span, exclude, newerOffset, reuse);
+      };
       const [{ messages: windowMessages, page }, branches] = await Promise.all([
-        fetchWindow(
-          provider,
-          sessionPath,
-          span,
-          shouldExcludeSidechain(shouldTreatAsSubagent)
-        ),
-        fetchBranches(),
+        loadWindow(), fetchBranches(),
       ]);
 
       // Stale response guard: 다른 세션으로 이동했거나(경로), 같은 세션의 더
@@ -714,7 +800,7 @@ export const createMessageSlice: StateCreator<
       // Apply system message filter (client-side; window-local)
       const filteredMessages = applySystemMessageFilter(windowMessages);
       const messageUpdateKind: MessageUpdateKind =
-        isInPlaceReload && (options?.reloadReason === "watcher" || options?.reloadReason === "refresh")
+        preserveWindow && (options?.reloadReason === "watcher" || options?.reloadReason === "refresh")
           ? "tail-refresh"
           : "replace";
 
@@ -726,6 +812,8 @@ export const createMessageSlice: StateCreator<
       }
 
       const nextPagination: PaginationState = {
+        ...(newerOffset ? { newerOffset } : {}),
+        ...(page.revision ? { revisionId: page.revision.id } : {}),
         currentOffset: page.next_offset,
         pageSize: MESSAGE_PAGE_SIZE,
         totalCount: page.total_count,
@@ -734,14 +822,55 @@ export const createMessageSlice: StateCreator<
       };
       const { conversationBranches, branchSelections } = branchesUpdate(branches);
 
-      if (isInPlaceReload && areMessagesEquivalent(get().messages, filteredMessages)) {
+      // Some lists skip transcript sizes or count tool results separately
+      // before merging. Update just the opened row from its page total.
+      // Codex and Open Interpreter omit progress records from list counts
+      // on purpose, so their raw page totals are not interchangeable.
+      const counts: Partial<Pick<FullAppStore, "selectedSession" | "sessions">> = {};
+      if (provider === "cursor" || provider === "cline" || provider === "zed" ||
+          provider === "amazonq" || provider === "kiro") {
+        const { selectedSession, sessions } = get();
+        if (selectedSession?.file_path === sessionPath && selectedSession.message_count !== page.total_count) {
+          counts.selectedSession = { ...selectedSession, message_count: page.total_count };
+        }
+        const index = sessions.findIndex((item) => item.file_path === sessionPath);
+        const row = sessions[index];
+        if (row && row.message_count !== page.total_count) {
+          counts.sessions = sessions.slice();
+          counts.sessions[index] = { ...row, message_count: page.total_count };
+        }
+      }
+
+      const hadBranches = !!get().conversationBranches;
+      const unchanged = isInPlaceReload && areMessagesEquivalent(get().messages, filteredMessages);
+      const refreshFind = () => {
+        if (!isInPlaceReload || !owner.ownsData()) return;
+        const watching = options?.reloadReason === "watcher";
+        // Only a complete, unchanged transcript without branches can rule out
+        // edits outside the window. Keep any in-flight local search alive too.
+        if (watching && unchanged && !hasUnloadedMessages(ownedPagination) &&
+            !hasUnloadedMessages(nextPagination) && !hadBranches && !conversationBranches) return;
+        clearSearchIndex();
+        const query = get().sessionSearch?.query;
+        if (!query?.trim()) return;
+        if (watching) {
+          void get().setSessionSearchQuery(query, "watcher");
+        } else if (options?.reloadReason === "filter" || options?.reloadReason === "refresh") {
+          void get().setSessionSearchQuery(query);
+        }
+      };
+
+      finishJump?.();
+      if (unchanged) {
         set({
+          ...counts,
           isLoadingMessages: false,
           pagination: nextPagination,
           messageUpdateKind,
           conversationBranches,
           branchSelections,
         });
+        refreshFind();
         return;
       }
 
@@ -751,6 +880,7 @@ export const createMessageSlice: StateCreator<
         nextPagination.hasMore &&
         selectDisplayedMessages({ messages: filteredMessages, conversationBranches, branchSelections }).length === 0;
       set({
+        ...counts,
         messages: filteredMessages,
         messageUpdateKind,
         pagination: nextPagination,
@@ -762,15 +892,19 @@ export const createMessageSlice: StateCreator<
       // Load subagent sessions (non-blocking). windowMessages는 시스템 메시지 필터
       // 적용 전 — meta.json 기반 매핑(주 경로)은 window와 무관하게 동작.
       void get().loadSubagents(sessionPath, windowMessages);
-      if (shownEmpty) await pageBackToShownPath(() => owner.ownsData());
+      if (shownEmpty) await pageBackToShownPath(() => owner.ownsData(), !!finishJump);
 
-      // Search index is built lazily on first search to avoid blocking UI
-      // when loading large sessions (47k+ messages with tokenize:"full" is expensive).
+      refreshFind();
     } catch (error) {
       console.error("Failed to load session messages:", error);
       // Abandoned (another session, a newer load, or a navigation since):
       // the failure is not the user's concern on the screen they are on.
       if (!owner.ownsFeedback()) return;
+      // A failed end jump leaves the previous page available for retry.
+      if (finishJump) {
+        toast.error(i18n.t("common.error.unexpected"));
+        return;
+      }
       // 서브에이전트 로딩 실패 시 toast로 알림 (전체 페이지 에러 방지).
       // shouldTreatAsSubagent(pre-await 캡처)를 사용해 await 중 stack 변이에 영향받지 않음.
       const message = error instanceof Error ? error.message : String(error);
@@ -802,18 +936,49 @@ export const createMessageSlice: StateCreator<
         set({ pagination: { ...ownedPagination, isLoadingMore: false } });
       }
     }
+  };
+
+  return {
+    ...initialMessageState,
+
+  reloadCurrent: async (reason, fresh) => {
+    const current = get().selectedSession;
+    if (!current) return;
+    // Restoring only fills a conversation that came back empty; one that
+    // still holds its messages is already current, and one whose load is
+    // still in flight is about to be (a second load would supersede it and
+    // fetch the same window again).
+    if (
+      reason === "restore" &&
+      (get().messages.length > 0 || get().isLoadingMessages)
+    ) {
+      return;
+    }
+    const target = fresh?.file_path === current.file_path ? fresh : current;
+    // Same file, so `selectSession` takes its in-place path; "none" because a
+    // reload is not a WebUI history step.
+    await get().selectSession(target, { history: "none", reloadReason: reason });
   },
+
+  selectSession,
 
   loadMoreMessages: async () => {
     await loadOlderPage(MESSAGE_PAGE_SIZE);
   },
 
+  loadNewerMessages: async (toLatest = false) => {
+    if (toLatest) ++latestLookup;
+    await loadPage({ kind: toLatest ? "latest" : "newer" });
+  },
+
   ensureMessageLoaded: async (uuid: string) => {
+    const lookup = ++latestLookup;
+    const target = get().targetRequest;
     const isLoaded = () => get().messages.some((m) => m.uuid === uuid);
     if (isLoaded()) return true;
 
     const session = get().selectedSession;
-    if (!session || !get().pagination.hasMore) return false;
+    if (!session || !hasUnloadedMessages(get().pagination)) return false;
     const epoch = sessionLoadEpoch;
 
     const sessionPath = session.file_path;
@@ -824,6 +989,7 @@ export const createMessageSlice: StateCreator<
       isLatest: () => epoch === sessionLoadEpoch,
     });
 
+    const ownsLookup = () => owner.ownsData() && lookup === latestLookup && target === get().targetRequest;
     let offset: number | null;
     try {
       offset = await api<number | null>("get_provider_message_offset", {
@@ -836,20 +1002,29 @@ export const createMessageSlice: StateCreator<
       console.error("Failed to locate message offset:", error);
       // Another session, or a navigation since (even a screen switch within
       // this session): not the user's concern on the screen they are on now.
-      if (owner.ownsFeedback()) {
+      if (ownsLookup() && owner.ownsFeedback()) {
         const message = error instanceof Error ? error.message : String(error);
         toast.error(`Failed to locate message: ${message}`);
       }
       return false;
     }
     if (offset == null) return false;
-    if (!owner.ownsData()) return false;
+    if (!ownsLookup()) return false;
+    if (isLoaded()) return true;
+
+    // Nearby hits keep the current page. A distant hit costs one window,
+    // independent of the number of intervening pages.
+    const { currentOffset, newerOffset = 0 } = get().pagination;
+    if (offset < newerOffset || offset + 1 - currentOffset > 500) {
+      await loadPage({ kind: "target", uuid, offset, owns: ownsLookup });
+      return ownsLookup() && isLoaded();
+    }
 
     // Extend the window until it covers offset (+1 because offset is 0-based
-    // from the newest end). Pages are serialized through loadOlderChain.
+    // from the newest end). Pages are serialized through pageChain.
     const needed = offset + 1;
     while (
-      owner.ownsData() &&
+      ownsLookup() &&
       get().pagination.hasMore &&
       get().pagination.currentOffset < needed
     ) {
@@ -863,7 +1038,7 @@ export const createMessageSlice: StateCreator<
 
     // The uuid may still be absent even when covered (e.g. a claude
     // tool_result that merged into its assistant message) — report honestly.
-    return isLoaded();
+    return ownsLookup() && isLoaded();
   },
 
   fetchFullSessionMessages: async () => {
@@ -871,7 +1046,7 @@ export const createMessageSlice: StateCreator<
     if (!session) return [];
 
     // Loaded window already covers the whole session — reuse it.
-    if (!get().pagination.hasMore) return selectDisplayedMessages(get());
+    if (!hasUnloadedMessages(get().pagination)) return selectDisplayedMessages(get());
 
     const inSubagent = get().parentSessionStack.length > 0;
     const excludeSidechain = shouldExcludeSidechain(inSubagent);

@@ -22,6 +22,8 @@
 //! `workspace.json`'s `folder` URI (same convention Cursor uses), so
 //! sessions are grouped per real project directory.
 
+use super::search_hits::{by_instant, RankedHits};
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -234,7 +236,7 @@ fn validate_session_path_in(raw: &str, storage_roots: &[PathBuf]) -> Result<Path
     Ok(canonical)
 }
 
-fn validate_session_path(session_path: &str) -> Result<PathBuf, String> {
+pub(super) fn validate_session_path(session_path: &str) -> Result<PathBuf, String> {
     let roots = get_storage_roots();
     validate_session_path_in(session_path, &roots)
 }
@@ -604,15 +606,11 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Naive case-insensitive search across every chat session.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
-    let mut results = Vec::new();
-    let query_lower = query.to_lowercase();
-    for root in get_user_data_roots() {
-        search_user_data(&root.path, &query_lower, limit, &mut results)?;
-        if results.len() >= limit {
-            break;
-        }
-    }
-    Ok(results)
+    search_roots(default_search_roots(), query, limit)
+}
+
+pub(super) fn default_search_roots() -> Vec<PathBuf> {
+    get_user_data_roots().into_iter().map(|r| r.path).collect()
 }
 
 pub fn search_from_user_data_path(
@@ -620,17 +618,41 @@ pub fn search_from_user_data_path(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    search_roots(vec![user_data_path.to_path_buf()], query, limit)
+}
+
+fn search_roots(
+    roots: Vec<PathBuf>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let filters = SearchFilters::unrestricted();
+    let mut hits = RankedHits::new(limit, &filters, by_instant);
+    search_into(&roots, query, &mut hits, &|_| {})?;
+    Ok(hits.into_candidates())
+}
+
+pub(super) fn search_into(
+    roots: &[PathBuf],
+    query: &str,
+    results: &mut RankedHits<'_>,
+    tag: &dyn Fn(&mut ClaudeMessage),
+) -> Result<(), String> {
     let query_lower = query.to_lowercase();
-    let mut results = Vec::new();
-    search_user_data(user_data_path, &query_lower, limit, &mut results)?;
-    Ok(results)
+    for root in roots {
+        search_user_data(root, &query_lower, results, tag)?;
+        if results.source_full() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn search_user_data(
     user_data: &Path,
     query_lower: &str,
-    limit: usize,
-    results: &mut Vec<ClaudeMessage>,
+    results: &mut RankedHits<'_>,
+    tag: &dyn Fn(&mut ClaudeMessage),
 ) -> Result<(), String> {
     let ws_root = user_data.join("workspaceStorage");
     let mut project_dirs = Vec::new();
@@ -665,7 +687,7 @@ fn search_user_data(
         for session_path in session_files {
             if let Ok(messages) = load_messages(&session_path.to_string_lossy()) {
                 for mut msg in messages {
-                    if results.len() >= limit {
+                    if results.source_full() {
                         return Ok(());
                     }
                     if let Some(content) = &msg.content {
@@ -674,6 +696,7 @@ fn search_user_data(
                                 msg.project_name = Some(name.clone());
                                 msg.project_path = Some(path.clone());
                             }
+                            tag(&mut msg);
                             results.push(msg);
                         }
                     }

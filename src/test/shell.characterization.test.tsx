@@ -386,6 +386,24 @@ describe("shell characterization", () => {
     appStoreState.analyticsTab = "overview";
   });
 
+  it("shows the selected conversation while unrelated providers are still scanning", () => {
+    platformMock.isMobile = false;
+    computedMock.isMessagesView = true;
+    const before = { isLoading: appStoreState.isLoading, messages: appStoreState.messages };
+    try {
+      appStoreState.isLoading = true;
+      const { container, rerender } = render(<App />);
+      const viewer = () => container.querySelector('[data-stub="MessageViewer"]');
+      expect(viewer()).toHaveAttribute("data-props", expect.stringContaining('"isLoading":true'));
+
+      appStoreState.messages = [{ uuid: "ready", sessionId: "session-1", type: "user" }];
+      rerender(<App />);
+      expect(viewer()).toHaveAttribute("data-props", expect.stringContaining('"isLoading":false'));
+    } finally {
+      Object.assign(appStoreState, before);
+    }
+  });
+
   describe.each([
     ["desktop", false],
     ["mobile", true],

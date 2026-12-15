@@ -38,6 +38,7 @@
 //! allowlist: the Hermes root also holds credentials (`.env`, `auth.json`)
 //! and browser profiles, so it must not become a readable or watched tree.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -691,8 +692,12 @@ pub fn load_sessions(
     let Some(store) = store_by_key(&store_key, &ScanReport::default()) else {
         return Ok(Vec::new());
     };
-    let conn = open_db(&store.db)?;
-    load_sessions_conn(&store, &group, &conn)
+    super::summary_cache::try_read(
+        PROVIDER,
+        Path::new(project_path),
+        || super::message_source::Version::database(store.db.clone()),
+        || load_sessions_conn(&store, &group, &open_db(&store.db)?),
+    )
 }
 
 /// [`load_sessions`], recording in `report` a part of the root on the way to
@@ -862,14 +867,19 @@ fn message_rows(
     Ok(rows)
 }
 
-/// Load all visible messages of one Hermes session.
-pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+pub(super) fn message_location(session_path: &str) -> Result<(PathBuf, String), String> {
     let session = parse_session_path(session_path)?;
     let store = store_by_key(&session.store, &ScanReport::default())
         .ok_or_else(|| format!("Hermes store not found for {session_path}"))?;
-    let conn = open_db(&store.db)?;
+    Ok((store.db, session.session_id))
+}
+
+/// Load all visible messages of one Hermes session.
+pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+    let (db, id) = message_location(session_path)?;
+    let conn = open_db(&db)?;
     let schema = Schema::probe(&conn)?;
-    load_messages_conn(&conn, &schema, &session.session_id)
+    load_messages_conn(&conn, &schema, &id)
 }
 
 fn load_messages_conn(
@@ -1074,19 +1084,31 @@ fn normalize_tool_input(input: Value) -> Value {
 
 /// Case-insensitive search across every store, `limit`-capped.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     if query.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut results = Vec::new();
     for store in discover_stores(&ScanReport::default()) {
         if results.len() >= limit {
             break;
         }
-        if let Err(e) = search_store(&store, query, limit, &mut results) {
+        if let Err(e) = search_store(&store, query, limit, &mut results, filters) {
             log::warn!("Hermes search skipped store '{}': {e}", store.key);
         }
     }
-    Ok(results)
+    results
 }
 
 /// Values the viewer itself adds when it turns rows into blocks: the block
@@ -1126,6 +1148,7 @@ fn search_store(
     query: &str,
     limit: usize,
     results: &mut Vec<ClaudeMessage>,
+    filters: &SearchFilters<'_>,
 ) -> Result<(), String> {
     let conn = open_db(&store.db)?;
     let schema = Schema::probe(&conn)?;
@@ -1184,9 +1207,17 @@ fn search_store(
         }
         let project_name = project_display_name(&store.key, &group);
         let project_path = project_path(&store.key, &group);
+        if !filters.matches_project(Some(&project_path), Some(&project_name))
+            || !filters.matches_session(&session_id)
+        {
+            continue;
+        }
         for mut message in load_messages_conn(&conn, &schema, &session_id)? {
             if results.len() >= limit {
                 break;
+            }
+            if !filters.matches_message(&message) {
+                continue;
             }
             let matched = message
                 .content

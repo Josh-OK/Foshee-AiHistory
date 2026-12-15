@@ -60,6 +60,59 @@ function fixture() {
   return { scroller, instance, transaction, onChange, boundary, wheel, dispatch, frame, frames, hook };
 }
 
+it("keeps a search jump when old rows resize before the native scroll event", () => {
+  const f = fixture();
+  f.instance.scrollToIndex(80, { align: "start" });
+  f.scroller.dispatchEvent(new Event("scroll"));
+  expect(f.instance.scrollOffset).toBe(8000);
+
+  // WebKit measures the old mounted range in the jump frame, before
+  // reporting the new physical position back to the virtualizer.
+  f.instance.scrollToIndex(0, { align: "start" });
+  expect(f.scroller.scrollTop).toBe(0);
+  f.instance.resizeItem(74, 63);
+  f.instance.resizeItem(76, 82);
+  expect(f.scroller.scrollTop).toBe(0);
+  expect(f.instance.scrollOffset).toBe(0);
+  f.scroller.dispatchEvent(new Event("scroll"));
+  expect(f.instance.scrollOffset).toBe(0);
+});
+
+it("uses the actual clamped position of a jump and still anchors rows above it", () => {
+  const f = fixture();
+  f.instance.scrollToIndex(80, { align: "start" });
+  f.scroller.dispatchEvent(new Event("scroll"));
+  vi.mocked(f.scroller.scrollTo).mockImplementationOnce(() => { f.scroller.scrollTop = 407; });
+  f.instance.scrollToIndex(20, { align: "start" });
+  f.instance.resizeItem(1, 137);
+  expect(f.instance.scrollOffset).toBe(444);
+  expect(f.scroller.scrollTop).toBe(444);
+});
+
+it("leaves smooth scrolling to native events and ignores a replaced observer", () => {
+  const f = fixture();
+  f.instance.scrollToIndex(80, { align: "start", behavior: "smooth" });
+  expect(f.instance.scrollOffset).toBe(0.25);
+  f.scroller.dispatchEvent(new Event("scroll"));
+  expect(f.instance.scrollOffset).toBe(8000);
+  vi.mocked(f.scroller.scrollTo).mockImplementationOnce(() => {
+    f.scroller.scrollTop = 0;
+    f.transaction.deliverOffset.current = null;
+  });
+  f.instance.scrollToIndex(0, { align: "start" });
+  expect(f.instance.scrollOffset).toBe(8000);
+});
+
+it("does not discard a wheel queued between the jump and its native echo", () => {
+  const f = fixture();
+  f.instance.scrollToIndex(30, { align: "start" });
+  expect(f.dispatch().defaultPrevented).toBe(true);
+  f.scroller.dispatchEvent(new Event("scroll"));
+  f.onChange.mockClear();
+  f.frame();
+  expect(f.onChange).toHaveBeenCalled();
+});
+
 it("retains the committed owner and queued input across a suspended owner transition", () => {
   const f = fixture();
   expect(f.dispatch().defaultPrevented).toBe(true);

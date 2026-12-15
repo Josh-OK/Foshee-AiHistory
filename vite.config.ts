@@ -40,10 +40,7 @@ export default defineConfig(async () => {
 
   return {
     base: "./",
-    // The search worker is created with `{ type: "module" }`, and its
-    // dependency graph (flexsearch) contains dynamic imports that rollup on
-    // macOS treats as code-splitting — which the default `iife` worker format
-    // rejects. ES output matches the instantiation and works everywhere.
+    // Match the search worker's module type.
     worker: {
       format: "es" as const,
     },
@@ -134,11 +131,6 @@ export default defineConfig(async () => {
               id.includes("unist")
             ) {
               return "markdown";
-            }
-
-            // Search library
-            if (id.includes("flexsearch")) {
-              return "search-vendor";
             }
 
             // Data/state management bundle

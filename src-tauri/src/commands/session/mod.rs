@@ -15,7 +15,10 @@ mod chain;
 mod clear_unavailable;
 mod delete;
 mod edits;
+pub(super) mod find;
+pub(crate) mod index_cache;
 mod load;
+mod message_index;
 mod move_session;
 #[cfg(all(test, unix))]
 mod path_safety_tests;
@@ -42,6 +45,8 @@ pub use clear_unavailable::{
 };
 pub use delete::*;
 pub use edits::*;
+pub(crate) use find::ContentIndex;
+pub use find::{search_session_messages, SessionSearchField, SessionSearchHit};
 pub use load::*;
 pub use move_session::move_session_to_project;
 pub use rename::*;

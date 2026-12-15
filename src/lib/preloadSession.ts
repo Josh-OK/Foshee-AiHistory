@@ -158,8 +158,14 @@ type ProjectSessionsPair = { project: ClaudeProject; sessions: ClaudeSession[] }
 export async function loadSessionsFor(
   project: ClaudeProject,
   excludeSidechain: boolean,
+  sessionIds?: string[],
 ): Promise<ClaudeSession[]> {
   const providerId = project.provider ?? "claude";
+  if (sessionIds) {
+    return api<ClaudeSession[]>("load_provider_sessions", {
+      provider: providerId, projectPath: project.path, excludeSidechain, sessionIds,
+    });
+  }
   return api<ClaudeSession[]>(
     providerId !== "claude" ? "load_provider_sessions" : "load_project_sessions",
     providerId !== "claude"

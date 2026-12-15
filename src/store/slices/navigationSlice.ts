@@ -26,6 +26,7 @@
  * (`src/navigation/screenData.ts`); they never change the place and never
  * advance the epoch, and a navigation that starts meanwhile supersedes them.
  */
+import { hasUnloadedMessages } from "@/utils/pagination";
 import type { StateCreator } from "zustand";
 import type { FullAppStore } from "./types";
 import type { ClaudeMessage, ClaudeProject, ClaudeSession } from "../../types";
@@ -445,7 +446,7 @@ export const createNavigationSlice: StateCreator<
     // the transcript then has no rows to look the target up from.
     if (
       branchSelections !== previousSelections &&
-      get().pagination.hasMore &&
+      hasUnloadedMessages(get().pagination) &&
       selectDisplayedMessages(get()).length === 0
     ) {
       void get().lookUpTargetMessage();

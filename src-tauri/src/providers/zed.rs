@@ -25,6 +25,7 @@
 //! undocumented/unstable across Zed releases (see the `zed-chat-export`
 //! reference tool); tool results are treated as opaque JSON.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::opencode::ChildSession;
 use crate::providers::ProviderInfo;
@@ -40,7 +41,7 @@ const UNKNOWN_WORKSPACE: &str = "unknown";
 /// Longest session title taken from a thread's first prompt.
 const SUMMARY_MAX_CHARS: usize = 100;
 
-fn get_db_path() -> Option<PathBuf> {
+pub(super) fn get_db_path() -> Option<PathBuf> {
     // Mirror Zed's own `paths::data_dir()`. macOS uses ~/Library/Application
     // Support (== dirs::data_dir); Linux/FreeBSD and Windows use the *local*
     // data dir (XDG_DATA_HOME / %LOCALAPPDATA%, == dirs::data_local_dir), NOT
@@ -127,14 +128,17 @@ fn workspace_of(folder_paths: Option<&str>, folder_paths_order: Option<&str>) ->
 
 /// Column names present in `table` (via `PRAGMA table_info`). Lets SELECTs adapt
 /// to Zed's schema drift — older `threads` tables lack `folder_paths`/`created_at`.
-fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
-            cols.extend(rows.flatten());
-        }
-    }
-    cols
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
+    // An empty column set is a valid schema fallback. Never substitute
+    // it for a failed probe and wait for the same lock a second time.
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())
 }
 
 /// `name` when the column exists, else `NULL AS name` so the SELECT keeps the
@@ -184,7 +188,7 @@ pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
 }
 
 fn scan_projects_conn(conn: &Connection) -> Result<Vec<ClaudeProject>, String> {
-    let cols = table_columns(conn, "threads");
+    let cols = table_columns(conn, "threads")?;
     let sql = format!(
         "SELECT {}, {}, updated_at FROM threads {}",
         optional_col(&cols, "folder_paths"),
@@ -252,7 +256,7 @@ pub fn load_sessions(
 }
 
 fn load_sessions_conn(conn: &Connection, target_ws: &str) -> Result<Vec<ClaudeSession>, String> {
-    let cols = table_columns(conn, "threads");
+    let cols = table_columns(conn, "threads")?;
     // `data` only for threads without a title, which fall back to their
     // first prompt.
     let sql = format!(
@@ -390,7 +394,7 @@ pub fn load_subagents(session_path: &str) -> Result<Vec<ZedSubagent>, String> {
 }
 
 fn load_subagents_conn(conn: &Connection, parent_id: &str) -> Result<Vec<ZedSubagent>, String> {
-    let cols = table_columns(conn, "threads");
+    let cols = table_columns(conn, "threads")?;
     if !cols.contains("parent_id") {
         return Ok(Vec::new());
     }
@@ -491,15 +495,28 @@ fn spawning_calls(thread: &Value) -> HashMap<String, String> {
 
 /// Search across all Zed threads.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    search_conn(&open_db()?, query, limit)
+    search_conn(&open_db()?, query, limit, filters)
 }
 
-fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+fn search_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
-    let cols = table_columns(conn, "threads");
+    let cols = table_columns(conn, "threads")?;
     let sql = format!(
         "SELECT id, data_type, data, updated_at, {}, {} FROM threads {}",
         optional_col(&cols, "folder_paths"),
@@ -522,15 +539,23 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
 
     let mut results = Vec::new();
     for (id, data_type, data, updated_at, folder_paths, folder_paths_order) in rows.flatten() {
-        let Ok(json) = decode_thread_data(&data_type, &data) else {
-            continue;
-        };
         let ws = workspace_of(folder_paths.as_deref(), folder_paths_order.as_deref());
         let project_name = project_name_for(&ws);
         let project_path = project_path_for(&ws);
+        if !filters.matches_session(&id)
+            || !filters.matches_project(Some(&project_path), Some(&project_name))
+        {
+            continue;
+        }
+        let Ok(json) = decode_thread_data(&data_type, &data) else {
+            continue;
+        };
         for mut msg in parse_thread(&json, &id, updated_at.as_deref().unwrap_or("")) {
             if results.len() >= limit {
                 return Ok(results);
+            }
+            if !filters.matches_message(&msg) {
+                continue;
             }
             let matched = msg
                 .content
@@ -844,6 +869,13 @@ fn tool_result_content_part(item: &Value) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn locked_store_only_waits_once() {
+        crate::providers::scan_report::assert_single_busy_wait(|conn| {
+            assert!(scan_projects_conn(conn).is_err());
+        });
+    }
+
     fn db_thread() -> Value {
         json!({
             "title": "Fix LOGIN",
@@ -981,7 +1013,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("CREATE TABLE threads (id TEXT, summary TEXT)", [])
             .unwrap();
-        let cols = table_columns(&conn, "threads");
+        let cols = table_columns(&conn, "threads").unwrap();
         assert!(cols.contains("id") && cols.contains("summary"));
         assert!(!cols.contains("folder_paths"));
         assert_eq!(optional_col(&cols, "id"), "id");
@@ -1102,7 +1134,7 @@ mod tests {
         let b = path_of("/work/client-b/app");
         assert_ne!(a, b);
 
-        let hits = search_conn(&conn, "needle", 10).unwrap();
+        let hits = search_conn(&conn, "needle", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         for hit in &hits {
             let expected = if hit.session_id == "ta" { &a } else { &b };
@@ -1176,7 +1208,7 @@ mod tests {
         assert_eq!(projects[0].actual_path, "/zz/api");
         assert_eq!(projects[0].name, "api");
         assert_eq!(load_sessions_conn(&conn, "/zz/api").unwrap().len(), 1);
-        let hits = search_conn(&conn, "needle", 10).unwrap();
+        let hits = search_conn(&conn, "needle", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits[0].project_path.as_deref(), Some("zed:///zz/api"));
     }
 
@@ -1255,7 +1287,8 @@ mod tests {
             .collect();
         assert_eq!(listed, ["orphan", "parent"]);
         assert_eq!(scan_projects_conn(&conn).unwrap()[0].session_count, 2);
-        let hits = search_conn(&conn, "list the files", 10).unwrap();
+        let hits =
+            search_conn(&conn, "list the files", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "orphan");
 

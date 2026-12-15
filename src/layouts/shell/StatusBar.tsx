@@ -2,6 +2,7 @@
  * The status bar along the bottom (desktop only): version, counts, and what
  * is loading right now.
  */
+import { hasUnloadedMessages } from "@/utils/pagination";
 import { useTranslation } from "react-i18next";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { useAppStore } from "@/store/useAppStore";
@@ -34,7 +35,7 @@ export const StatusBar = ({
 }: StatusBarProps) => {
   const { t } = useTranslation();
   // The loaded window may be partial under message pagination: "+" says so.
-  const hasMoreMessages = useAppStore((s) => s.pagination.hasMore);
+  const hasMoreMessages = useAppStore((s) => hasUnloadedMessages(s.pagination));
   const isDetectingProviders = useAppStore((s) => s.isDetectingProviders);
   const projectsScanned = useAppStore((s) => s.projectsScanned);
   const projectsPending = !projectsScanned || isLoading || isLoadingProjects || isDetectingProviders;

@@ -159,7 +159,7 @@ fn is_gone(path: &Path) -> bool {
 }
 
 /// A database error that means the database could not be read.
-fn is_unreadable_db(error: &rusqlite::Error) -> bool {
+pub(super) fn is_unreadable_db(error: &rusqlite::Error) -> bool {
     use rusqlite::ErrorCode::{
         CannotOpen, DatabaseBusy, DatabaseCorrupt, DatabaseLocked, FileLockingProtocolFailed,
         NotADatabase, PermissionDenied, SystemIoFailure,
@@ -177,6 +177,31 @@ fn is_unreadable_db(error: &rusqlite::Error) -> bool {
                 | SystemIoFailure
         )
     )
+}
+
+/// Count SQLite busy callbacks instead of timing the operating system.
+#[cfg(test)]
+pub(super) fn assert_single_busy_wait(read: impl FnOnce(&rusqlite::Connection)) {
+    use rusqlite::{Connection, OpenFlags};
+    thread_local! {
+        static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.db");
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE records(id); BEGIN EXCLUSIVE;")
+        .unwrap();
+    let mut reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    WAITS.set(0);
+    reader
+        .busy_handler(Some(|_| {
+            WAITS.set(WAITS.get() + 1);
+            false
+        }))
+        .unwrap();
+    read(&reader);
+    assert_eq!(WAITS.get(), 1);
 }
 
 #[cfg(all(test, unix))]

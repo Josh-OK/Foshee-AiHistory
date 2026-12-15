@@ -221,6 +221,17 @@ pub(crate) fn load_sessions_reporting(
     Ok(sessions)
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    match resolve_session(session_path).ok()? {
+        SessionRef::Sdk { root, id } => {
+            let file = cline_sdk::transcript_path(&root, &id).ok()?;
+            Version::file(file)?.optional(root.join(&id).join(format!("{id}.json")))
+        }
+        SessionRef::Task { base, id } => Version::file(task_messages_path(&base, &id)),
+    }
+}
+
 /// Load messages from a Cline session, named by its `cline://` id or by the
 /// file it lists as its `file_path` (#707).
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {

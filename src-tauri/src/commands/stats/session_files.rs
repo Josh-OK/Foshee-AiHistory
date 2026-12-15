@@ -180,7 +180,164 @@ pub(crate) fn open_session_file(path: &Path, root: &Path) -> Result<(File, Metad
 /// chain, an archived session): [`open_session_file`] with the file's own
 /// folder as the root.
 pub(crate) fn open_history_file(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "macos")]
+    if let Some((folder, root)) = pinned_parent(path) {
+        // openat resolves a single name inside the pinned directory.
+        // Recheck the directory too: a hard link can name several paths.
+        let (file, metadata) = folder.open_child(path, None)?;
+        if opened_path(&folder.handle).as_ref() != Some(&root)
+            || !opened_inside(&file, &metadata, &root)
+        {
+            return Err(outside(&root));
+        }
+        return Ok(file);
+    }
     open_inside(path, &own_folder(path)?).map(|(file, _)| file)
+}
+
+/// Ask the kernel for the resolved location of the parent handle on
+/// macOS. This avoids walking the same ancestors twice per log. A linked
+/// or execute-only parent, or an unavailable handle path, keeps using the
+/// canonical path checks in `open_inside`.
+#[cfg(target_os = "macos")]
+fn pinned_parent(path: &Path) -> Option<(RecordFolder<'_>, PathBuf)> {
+    let folder = RecordFolder::open(path.parent()?).ok()?;
+    let root = opened_path(&folder.handle)?;
+    root.is_absolute().then_some((folder, root))
+}
+
+/// A flat directory of provider records. Pin it once for the whole batch
+/// and resolve only direct children relative to that handle. This avoids
+/// re-canonicalizing the same directory for every event in a long session.
+pub(crate) struct RecordFolder<'a> {
+    path: &'a Path,
+    #[cfg(unix)]
+    handle: File,
+    #[cfg(not(unix))]
+    root: PathBuf,
+}
+
+impl<'a> RecordFolder<'a> {
+    pub(crate) fn open(path: &'a Path) -> io::Result<Self> {
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            handle: rustix::fs::open(
+                path,
+                read_flags() | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )?
+            .into(),
+            #[cfg(not(unix))]
+            root: fs::canonicalize(path)?,
+        })
+    }
+
+    pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.read_versioned(path, None)
+    }
+
+    /// Validate direct children relative to the pinned directory. Long
+    /// event logs can otherwise walk the same ancestors thousands of times
+    /// per keystroke. The caller separately checks directory membership.
+    pub(crate) fn contains_version(&self, path: &Path, expected: FileVersion) -> bool {
+        if path.parent() != Some(self.path) {
+            return false;
+        }
+        // These stat layouts expose nanosecond timestamps. Keep the
+        // regular path checks for other layouts and pre-epoch times.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let (Some(name), Ok(mtime)) = (
+            path.file_name(),
+            expected.modified.duration_since(std::time::UNIX_EPOCH),
+        ) {
+            use rustix::fs::{statat, AtFlags, FileType};
+            let Ok(st) = statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                return false;
+            };
+            // Signedness and field widths vary across supported targets.
+            return FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+                && i128::from(st.st_dev) == i128::from(expected.id.device)
+                && i128::from(st.st_ino) == i128::from(expected.id.index)
+                && i128::from(st.st_size) == i128::from(expected.len)
+                && i128::from(st.st_mtime) == i128::from(mtime.as_secs())
+                && i128::from(st.st_mtime_nsec) == i128::from(mtime.subsec_nanos())
+                && i128::from(st.st_ctime) == i128::from(expected.changed.0)
+                && i128::from(st.st_ctime_nsec) == i128::from(expected.changed.1);
+        }
+        FileVersion::at(path) == Some(expected)
+    }
+
+    /// A version from a directory walk can stand in for the path stat,
+    /// never for the identity and type checks on the opened file.
+    pub(crate) fn read_versioned(
+        &self,
+        path: &Path,
+        version: Option<FileVersion>,
+    ) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        if path.parent() != Some(self.path) {
+            return Err(outside(self.path));
+        }
+        #[cfg(unix)]
+        let (file, meta) = self.open_child(path, version)?;
+        #[cfg(not(unix))]
+        let (file, meta) = open_inside(path, &self.root)?;
+        if let Some(expected) = version {
+            if FileVersion::opened(&file, &meta) != Some(expected) {
+                return Err(refused(CHANGED));
+            }
+        }
+        // Limit even a concurrently growing record to the opened length.
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(meta.len().min(64 * 1024)).unwrap_or_default());
+        file.take(meta.len()).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    fn open_child(
+        &self,
+        path: &Path,
+        version: Option<FileVersion>,
+    ) -> io::Result<(File, Metadata)> {
+        let name = path.file_name().ok_or_else(|| refused(NOT_REGULAR))?;
+        let checked = if let Some(stamp) = version {
+            Some(stamp.id)
+        } else {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                return Err(refused(A_SYMLINK));
+            }
+            if !meta.is_file() {
+                return Err(refused(NOT_REGULAR));
+            }
+            checked_id(path, &meta)?
+        };
+        #[cfg(test)]
+        swap_after_check::checked(path);
+        let file =
+            match rustix::fs::openat(&self.handle, name, read_flags(), rustix::fs::Mode::empty()) {
+                Ok(fd) => File::from(fd),
+                Err(errno) if errno == rustix::io::Errno::LOOP => return Err(refused(A_SYMLINK)),
+                Err(errno) => return Err(errno.into()),
+            };
+        let meta = file.metadata()?;
+        if !meta.is_file() || checked != file_id(&file, &meta)? {
+            return Err(refused(CHANGED));
+        }
+        blocking_reads(&file)?;
+        Ok((file, meta))
+    }
+}
+
+pub(crate) fn read_history_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    RecordFolder::open(path.parent().ok_or_else(|| refused(NOT_REGULAR))?)?.read(path)
+}
+
+pub(crate) fn read_history_text(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_history_bytes(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// The canonical folder of a history file: the root of a file a reader was
@@ -228,15 +385,18 @@ fn open_inside(path: &Path, root: &Path) -> io::Result<(File, Metadata)> {
     Ok((file, opened))
 }
 
+#[cfg(unix)]
+fn read_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC
+}
+
 /// Open `path` for reading without following a symlink at its last
 /// component and without blocking: a FIFO opens at once and is refused by
 /// the caller.
 #[cfg(unix)]
 fn open_without_following(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags};
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    match rustix::fs::open(path, flags, Mode::empty()) {
+    match rustix::fs::open(path, read_flags(), rustix::fs::Mode::empty()) {
         Ok(fd) => Ok(File::from(fd)),
         Err(errno) if errno == rustix::io::Errno::LOOP => Err(refused(A_SYMLINK)),
         Err(errno) => Err(errno.into()),
@@ -282,10 +442,232 @@ fn blocking_reads(_file: &File) -> io::Result<()> {
 /// Unix, volume serial number and file index on Windows). What an opened
 /// handle is compared on against the file that was checked, and what the
 /// stats cache keys its entries by (`stats/cache.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileId {
     device: u64,
     index: u64,
+}
+
+/// The version of a regular history file. Keep the full timestamp: an
+/// atomic replacement can have the same length and even the same mtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileVersion {
+    pub id: FileId,
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+    // In-place rewrites can preserve both the byte length and mtime.
+    #[cfg(unix)]
+    #[serde(default)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    #[serde(default)]
+    changed: i64,
+}
+
+impl FileVersion {
+    /// For an index of paths already enumerated by a history walk. Readers
+    /// must still open through the usual helpers before reading any bytes.
+    pub fn at(path: &Path) -> Option<Self> {
+        Self::from_metadata(path, &fs::symlink_metadata(path).ok()?)
+    }
+
+    pub(crate) fn from_metadata(path: &Path, meta: &Metadata) -> Option<Self> {
+        if !meta.is_file() {
+            return None;
+        }
+        Self::for_path(path, meta)
+    }
+
+    /// Only for tracking membership of enumerated log directories. Where
+    /// the platform cannot establish an identity, do not cache the tree.
+    pub(crate) fn directory(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        Self::for_path(path, &meta)
+    }
+
+    #[cfg(not(windows))]
+    fn for_path(path: &Path, meta: &Metadata) -> Option<Self> {
+        Self::from_id(checked_id(path, meta).ok()??, meta)
+    }
+
+    #[cfg(not(windows))]
+    pub fn opened(file: &File, meta: &Metadata) -> Option<Self> {
+        Self::from_id(file_id(file, meta).ok()??, meta)
+    }
+
+    #[cfg(not(windows))]
+    fn from_id(id: FileId, meta: &Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            id,
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    pub fn current(file: &File) -> Option<Self> {
+        Self::opened(file, &file.metadata().ok()?)
+    }
+}
+
+#[cfg(windows)]
+impl FileVersion {
+    // Open the record itself for attributes only. Directory handles need
+    // BACKUP_SEMANTICS, including the event and part directories checked
+    // before reusing an OpenHands or legacy OpenCode/Kilo transcript.
+    fn for_path(path: &Path, checked: &Metadata) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        };
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if checked.is_dir() {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(flags)
+            .open(path)
+            .ok()?;
+        let meta = handle.metadata().ok()?;
+        if meta.file_type() != checked.file_type() {
+            return None;
+        }
+        Self::opened(&handle, &meta)
+    }
+
+    pub fn opened(file: &File, meta: &Metadata) -> Option<Self> {
+        Some(Self {
+            id: file_id(file, meta).ok()??,
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            changed: change_time(file)?,
+        })
+    }
+}
+
+// LastWriteTime can be restored after a rewrite. The stable Rust
+// metadata API does not yet expose ChangeTime (rust-lang/rust#121478).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn change_time(file: &File) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: file owns the live handle. FileBasicInfo writes a
+    // FILE_BASIC_INFO to the writable buffer of exactly that size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            u32::try_from(size_of::<FILE_BASIC_INFO>()).ok()?,
+        )
+    };
+    if ok == 0 || info.ChangeTime == 0 || info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    Some(info.ChangeTime)
+}
+
+/// A single read must have a finite end, even while the session is active.
+/// Only a retry after a concurrent change pays for hashing the original
+/// bytes. A verified append can serve that request but cannot fill a cache.
+pub(crate) struct HistorySnapshot {
+    pub path: PathBuf,
+    pub file: File,
+    pub version: Option<FileVersion>,
+    prefix: Option<[u8; 32]>,
+}
+
+impl HistorySnapshot {
+    pub fn open(path: PathBuf, verify_growth: bool) -> Result<Self, String> {
+        let file =
+            open_history_file(&path).map_err(|e| format!("Failed to open session file: {e}"))?;
+        let version = FileVersion::current(&file);
+        Ok(Self::from_file(path, file, version, verify_growth))
+    }
+
+    /// Like `open()`, with a canonical root from the current directory walk.
+    /// Check each opened handle even when its statistics may already exist.
+    pub(crate) fn open_in(path: PathBuf, root: &Path, verify_growth: bool) -> Result<Self, String> {
+        let (file, metadata) = open_session_file(&path, root)?;
+        let version = FileVersion::opened(&file, &metadata);
+        Ok(Self::from_file(path, file, version, verify_growth))
+    }
+
+    fn from_file(
+        path: PathBuf,
+        file: File,
+        version: Option<FileVersion>,
+        verify_growth: bool,
+    ) -> Self {
+        let prefix = if verify_growth {
+            version.and_then(|v| prefix_hash(&file, v.len))
+        } else {
+            None
+        };
+        Self {
+            path,
+            file,
+            version,
+            prefix,
+        }
+    }
+
+    pub fn limit(&self) -> Option<u64> {
+        self.version.map(|v| v.len)
+    }
+
+    pub fn unchanged(&self) -> bool {
+        self.version.is_none_or(|v| {
+            FileVersion::current(&self.file) == Some(v) && FileVersion::at(&self.path) == Some(v)
+        })
+    }
+
+    pub fn readable(&self) -> bool {
+        if self.unchanged() {
+            return true;
+        }
+        let (Some(start), Some(prefix)) = (self.version, self.prefix) else {
+            return false;
+        };
+        let grew = |v: FileVersion| v.id == start.id && v.len > start.len;
+        FileVersion::current(&self.file).is_some_and(grew)
+            && FileVersion::at(&self.path).is_some_and(grew)
+            && prefix_hash(&self.file, start.len) == Some(prefix)
+            && FileVersion::at(&self.path).is_some_and(grew)
+    }
+}
+
+/// Stream a bounded prefix without allocating or mapping the whole log.
+/// The same handle is also used by the compressed rollout decoder.
+fn prefix_hash(mut file: &File, len: u64) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek};
+    file.rewind().ok()?;
+    let mut hash = Sha256::new();
+    let read = io::copy(&mut file.take(len), &mut hash);
+    file.rewind().ok()?;
+    (read.ok()? == len).then(|| hash.finalize().into())
+}
+
+pub(crate) fn snapshot_slice(bytes: &[u8], limit: Option<u64>) -> Result<&[u8], String> {
+    match limit {
+        None => Ok(bytes),
+        Some(len) => usize::try_from(len)
+            .ok()
+            .and_then(|len| bytes.get(..len))
+            .ok_or_else(|| "Session shrank while reading".into()),
+    }
 }
 
 /// The identity of the regular file `checked` describes, which is at `path`.
@@ -342,7 +724,7 @@ pub(crate) fn file_id(file: &File, _opened: &Metadata) -> io::Result<Option<File
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` keeps its handle open for the duration of the call, and
     // `info` is a writable struct of the type the call fills.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(Some(FileId {
@@ -513,6 +895,7 @@ mod raw_open_guard {
         "src/commands/claude_settings/metadata.rs",
         "src/commands/stats.rs",
         "src/commands/stats/cache.rs",
+        "src/commands/stats/provider_cache.rs",
         "src/commands/stats/usage_breakdown.rs",
         "src/commands/stats/usage_breakdown/aggregate.rs",
         "src/commands/stats/usage_breakdown/availability.rs",
@@ -523,7 +906,9 @@ mod raw_open_guard {
         "src/commands/session/branches.rs",
         "src/commands/session/chain.rs",
         "src/commands/session/edits.rs",
+        "src/commands/session/find.rs",
         "src/commands/session/load.rs",
+        "src/commands/session/message_index.rs",
         "src/commands/session/prompt_history.rs",
         "src/commands/session/rename.rs",
         "src/commands/session/search.rs",
@@ -531,8 +916,15 @@ mod raw_open_guard {
         "src/commands/multi_provider.rs",
         "src/commands/project.rs",
         "src/commands/watcher.rs",
+        "src/commands/watcher/recent.rs",
         "src/export.rs",
+        "src/providers/antigravity_cli.rs",
         "src/providers/claude_ai.rs",
+        "src/providers/codex.rs",
+        "src/providers/codex/window.rs",
+        "src/providers/message_source.rs",
+        "src/providers/opencode.rs",
+        "src/providers/openhands.rs",
         "src/providers/qoder.rs",
         "src/providers/cursor_acp.rs",
         "src/providers/kiro_files.rs",
@@ -1059,6 +1451,96 @@ use std::fs::read;
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+mod snapshot_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn provider_directory_versions_distinguish_folders_from_regular_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let child = parent.join("part");
+        fs::create_dir(&child).unwrap();
+        let log = child.join("event.json");
+        fs::write(&log, b"{}").unwrap();
+        let folder = FileVersion::directory(&child).expect("versioned provider directory");
+        assert_eq!(FileVersion::directory(&child), Some(folder));
+        assert_ne!(folder.id, FileVersion::directory(parent).unwrap().id);
+        assert!(FileVersion::at(&child).is_none());
+        assert!(FileVersion::directory(&log).is_none());
+        assert_eq!(
+            FileVersion::current(&File::open(&log).unwrap()).unwrap(),
+            FileVersion::at(&log).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_in_place_rewrite_can_restore_the_write_time_but_changes_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("transcript.jsonl");
+        fs::write(&log, b"one\n").unwrap();
+        let before = FileVersion::at(&log).unwrap();
+        // A second write inside the very same filesystem clock tick
+        // would make the two versions indistinguishable.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        fs::write(&log, b"two\n").unwrap();
+        File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(before.modified)
+            .unwrap();
+        let after = FileVersion::at(&log).unwrap();
+        assert_eq!(before.id, after.id);
+        assert_eq!(before.len, after.len);
+        assert_eq!(before.modified, after.modified);
+        assert_ne!(before, after);
+        assert_eq!(
+            FileVersion::current(&File::open(&log).unwrap()),
+            Some(after)
+        );
+    }
+
+    #[test]
+    fn only_a_verified_append_can_serve_an_older_prefix_without_caching() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.jsonl");
+        fs::write(&path, b"one\n").unwrap();
+        let first = HistorySnapshot::open(path.clone(), false).unwrap();
+        let retry = HistorySnapshot::open(path.clone(), true).unwrap();
+        assert!(first.unchanged() && retry.unchanged());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"two\n")
+            .unwrap();
+        assert!(!first.readable());
+        assert!(!retry.unchanged());
+        assert!(retry.readable());
+        let mut actual = Vec::new();
+        (&retry.file).read_to_end(&mut actual).unwrap();
+        assert_eq!(snapshot_slice(&actual, retry.limit()).unwrap(), b"one\n");
+        assert!(snapshot_slice(b"x", retry.limit()).is_err());
+        assert_eq!(snapshot_slice(&actual, None).unwrap(), b"one\ntwo\n");
+    }
+
+    #[test]
+    fn growing_after_a_rewrite_or_replacement_is_not_an_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.jsonl");
+        fs::write(&path, b"one\n").unwrap();
+        let original = HistorySnapshot::open(path.clone(), true).unwrap();
+        fs::write(&path, b"two\nthree\n").unwrap();
+        assert!(!original.readable());
+        let changed = HistorySnapshot::open(path.clone(), true).unwrap();
+        fs::rename(&path, dir.path().join("previous")).unwrap();
+        fs::write(&path, b"two\nthree\nfour\n").unwrap();
+        assert!(!changed.readable());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1256,6 +1738,32 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn history_file_checks_the_file_and_its_parent_at_open() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let other = fs::canonicalize(outside.path()).unwrap();
+        let folder = root.join("active");
+        let session = folder.join("one.jsonl");
+        let moved = other.join("moved");
+        fs::create_dir(&folder).unwrap();
+        touch(&session);
+        touch(&other.join("one.jsonl"));
+        // The link has another name outside the root. Handle paths alone
+        // do not identify the directory in that case (ADR 0003 §7).
+        fs::hard_link(&session, other.join("alias")).unwrap();
+        assert!(open_history_file(&session).is_ok());
+        let at = folder.clone();
+        swap_after_check::arm(&session, move || {
+            fs::rename(&at, moved).unwrap();
+            symlink(other, at).unwrap();
+        });
+        assert!(open_history_file(&session).is_err());
+        assert!(swap_after_check::disarm());
+    }
+
     /// A direct reader opens a regular file, and refuses a directory, a link
     /// and a FIFO named like a session without blocking. The folder may be
     /// reached through a link (#355).
@@ -1338,6 +1846,41 @@ mod tests {
         assert!(made.success(), "mkfifo {}", path.display());
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_record_folder_only_reads_its_own_regular_children() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let file = root.path().join("one.json");
+        let other = outside.path().join("one.json");
+        fs::write(&file, "one").unwrap();
+        fs::write(&other, "other").unwrap();
+        let folder = RecordFolder::open(root.path()).unwrap();
+        assert_eq!(folder.read(&file).unwrap(), b"one");
+        let prior = FileVersion::at(&file);
+        assert!(folder.contains_version(&file, prior.unwrap()));
+        assert!(!folder.contains_version(&other, FileVersion::at(&other).unwrap()));
+        fs::write(&file, "longer").unwrap();
+        assert!(!folder.contains_version(&file, prior.unwrap()));
+        assert!(folder.contains_version(&file, FileVersion::at(&file).unwrap()));
+        assert!(folder.read_versioned(&file, prior).is_err());
+        assert_eq!(folder.read(&file).unwrap(), b"longer");
+        assert!(folder.read(&other).is_err());
+        assert!(folder.read(&root.path().join("sub/../one.json")).is_err());
+        let at = file.clone();
+        swap_after_check::arm(&file, move || {
+            fs::remove_file(&at).unwrap();
+            symlink(other, at).unwrap();
+        });
+        assert!(folder.read(&file).is_err());
+        assert!(swap_after_check::disarm());
+        assert!(!folder.contains_version(&file, prior.unwrap()));
+        fs::remove_file(&file).unwrap();
+        mkfifo(&file);
+        assert!(!folder.contains_version(&file, prior.unwrap()));
+        assert!(folder.read(&file).is_err());
+    }
+
     /// `open_session_file` decides at the open, not by the check it makes
     /// first: a file swapped right after that check for a link out of the
     /// root, or for a FIFO, is refused, and the FIFO does not block the open
@@ -1353,7 +1896,12 @@ mod tests {
         fs::write(&secret, "{\"secret\":true}\n").unwrap();
 
         let mut opened = Vec::new();
-        for swap in ["link", "fifo"] {
+        for (swap, direct) in [
+            ("link", false),
+            ("fifo", false),
+            ("link", true),
+            ("fifo", true),
+        ] {
             touch(&session);
             let (at, target) = (session.clone(), secret.clone());
             swap_after_check::arm(&session, move || {
@@ -1366,7 +1914,13 @@ mod tests {
             });
             let (sent, received) = std::sync::mpsc::channel();
             let (path, within) = (session.clone(), root.clone());
-            std::thread::spawn(move || sent.send(open_session_file(&path, &within).is_ok()));
+            std::thread::spawn(move || {
+                sent.send(if direct {
+                    open_history_file(&path).is_ok()
+                } else {
+                    open_session_file(&path, &within).is_ok()
+                })
+            });
             let result = match received.recv_timeout(std::time::Duration::from_secs(10)) {
                 Ok(true) => "read",
                 Ok(false) => "refused",
@@ -1377,12 +1931,17 @@ mod tests {
                     "stalled"
                 }
             };
-            opened.push((swap, swap_after_check::disarm(), result));
+            opened.push((swap, direct, swap_after_check::disarm(), result));
             fs::remove_file(&session).unwrap();
         }
         assert_eq!(
             opened,
-            [("link", true, "refused"), ("fifo", true, "refused")]
+            [
+                ("link", false, true, "refused"),
+                ("fifo", false, true, "refused"),
+                ("link", true, true, "refused"),
+                ("fifo", true, true, "refused")
+            ]
         );
     }
 }

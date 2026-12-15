@@ -44,6 +44,7 @@
 //! `workspace-directories` record; a session with none of them is grouped by
 //! the folder it is stored in.
 
+use crate::commands::session::SearchFilters;
 use crate::commands::session::{
     fill_missing_timestamps, is_viewer_visible_line, parse_viewer_line,
 };
@@ -155,7 +156,7 @@ pub fn detect() -> Option<ProviderInfo> {
     })
 }
 
-fn is_transcript_name(path: &Path) -> bool {
+pub(crate) fn is_transcript_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -231,7 +232,7 @@ struct MetaMessage {
 }
 
 /// What one pass over a transcript finds for its session row.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct SessionMeta {
     session_id: Option<String>,
     cwd: Option<String>,
@@ -494,8 +495,21 @@ fn read_sidecar(transcript: &Path, root: &Path) -> Sidecar {
 /// The session row of one transcript; `None` when it cannot be read
 /// (recorded) or holds no message.
 fn read_transcript(path: &Path, root: &Path, report: &ScanReport) -> Option<Transcript> {
-    let (text, modified) = report.read(path, read_text(path, root))?;
-    let meta = read_meta(&text);
+    // Recheck the opened file's identity and containment even on a hit.
+    // The adjacent IDE title is independent and is always read below.
+    let (mut file, metadata) = report.read(path, session_files::open_session_file(path, root))?;
+    let modified = metadata.modified().ok();
+    let opened = session_files::FileVersion::opened(&file, &metadata);
+    let meta = super::summary_cache::read(
+        PROVIDER,
+        path,
+        || super::message_source::Version::matching(path, opened),
+        || {
+            let mut bytes = Vec::new();
+            report.read(path, file.read_to_end(&mut bytes))?;
+            Some(read_meta(&String::from_utf8_lossy(&bytes)))
+        },
+    )?;
     if meta.message_count == 0 {
         return None;
     }
@@ -645,6 +659,12 @@ pub fn load_messages_with_subagents(session_path: &str) -> Result<Vec<ClaudeMess
     Ok(messages)
 }
 
+pub(super) fn check_transcript(path: &Path) -> Option<()> {
+    let root = store_root_of(path).ok()?;
+    session_files::open_session_file(path, &root).ok()?;
+    Some(())
+}
+
 #[allow(unsafe_code)] // Read-only mapping, as the Claude loader does.
 fn read_messages(path: &Path, root: &Path) -> Result<Vec<ClaudeMessage>, String> {
     let (file, _) = session_files::open_session_file(path, root)?;
@@ -652,7 +672,7 @@ fn read_messages(path: &Path, root: &Path) -> Result<Vec<ClaudeMessage>, String>
     // Qoder appends to a transcript, it never rewrites one in place.
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to memory-map {}: {e}", path.display()))?;
-    Ok(messages_from_bytes(&mmap))
+    Ok(messages_from_bytes(path, &mmap))
 }
 
 /// The model slot a line selects: a `runtime-config` record's `model`, or a
@@ -701,7 +721,7 @@ fn records_tokens(usage: &TokenUsage) -> bool {
         || nested > 0
 }
 
-fn messages_from_bytes(bytes: &[u8]) -> Vec<ClaudeMessage> {
+fn messages_from_bytes(path: &Path, bytes: &[u8]) -> Vec<ClaudeMessage> {
     let line_starts = find_line_starts(bytes);
     let line_at = |i: usize| {
         let end = line_starts.get(i + 1).map_or(bytes.len(), |&e| e - 1);
@@ -709,7 +729,8 @@ fn messages_from_bytes(bytes: &[u8]) -> Vec<ClaudeMessage> {
     };
     let mut slot: Option<String> = None;
     let mut messages: Vec<(usize, ClaudeMessage)> = Vec::new();
-    for index in 0..line_starts.len() {
+    let mut buf = Vec::new();
+    for (index, &start) in line_starts.iter().enumerate() {
         let line = line_at(index);
         if line.is_empty() {
             continue;
@@ -717,8 +738,7 @@ fn messages_from_bytes(bytes: &[u8]) -> Vec<ClaudeMessage> {
         if let Some(selected) = model_slot(line) {
             slot = Some(selected);
         }
-        let mut buf = line.to_vec();
-        let Some(mut message) = parse_viewer_line(index, &mut buf) else {
+        let Some(mut message) = parse_viewer_line(path, start, line, &mut buf) else {
             continue;
         };
         if !matches!(
@@ -748,8 +768,20 @@ fn messages_from_bytes(bytes: &[u8]) -> Vec<ClaudeMessage> {
 
 /// Search every Qoder session for `query` (case-insensitive).
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     if limit == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let query_lower = query.to_lowercase();
     let report = ScanReport::default();
@@ -765,11 +797,13 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
             let mut hits: Vec<ClaudeMessage> = messages
                 .into_iter()
                 .filter(|message| {
-                    message
-                        .content
-                        .as_ref()
-                        .is_some_and(|c| search_json_value_case_insensitive(c, &query_lower))
+                    filters.matches_message(message)
+                        && message
+                            .content
+                            .as_ref()
+                            .is_some_and(|c| search_json_value_case_insensitive(c, &query_lower))
                 })
+                .take(limit - results.len())
                 .collect();
             if hits.is_empty() {
                 continue;
@@ -782,18 +816,22 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
                 },
                 |transcript| transcript.group_key(),
             );
-            for hit in &mut hits {
-                hit.project_name = Some(leaf_name(&key));
-                hit.project_path = Some(format!("{SCHEME}{key}"));
+            let name = leaf_name(&key);
+            let project = format!("{SCHEME}{key}");
+            if !filters.matches_project(Some(&project), Some(&name)) {
+                continue;
             }
-            hits.truncate(limit - results.len());
+            for hit in &mut hits {
+                hit.project_name = Some(name.clone());
+                hit.project_path = Some(project.clone());
+            }
             results.extend(hits);
             if results.len() >= limit {
-                return Ok(results);
+                return results;
             }
         }
     }
-    Ok(results)
+    results
 }
 
 /// Display name of a `qoder://<cwd>` project.
@@ -969,6 +1007,20 @@ mod tests {
         assert_eq!(info.id, "qoder");
         assert!(info.is_available);
         assert_eq!(PathBuf::from(info.base_path), cli.join("projects"));
+    }
+
+    #[test]
+    fn idless_rows_survive_a_reread_of_the_qoder_transcript() {
+        let path = Path::new("session.jsonl");
+        let line = r#"{"type":"user","sessionId":"s","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"question\ntext"}}"#;
+        let bytes = format!("{line}\n\n{line}\n");
+        let before = messages_from_bytes(path, bytes.as_bytes());
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0].uuid, before[1].uuid);
+        let after = messages_from_bytes(path, format!("{bytes}{line}\n").as_bytes());
+        assert_eq!(after.len(), 3);
+        assert_eq!(before[0].uuid, after[0].uuid);
+        assert_eq!(before[1].uuid, after[1].uuid);
     }
 
     #[test]
@@ -1259,6 +1311,16 @@ mod tests {
         let projects = scan_projects().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].path, "qoder://d:/repos/parser");
+        let event =
+            crate::commands::watcher::to_file_watch_event(&notify_debouncer_mini::DebouncedEvent {
+                path: transcript.clone(),
+                kind: notify_debouncer_mini::DebouncedEventKind::Any,
+            })
+            .unwrap();
+        assert_eq!(
+            event.session_path,
+            crate::utils::strip_windows_extended_prefix(&transcript).to_string_lossy()
+        );
         assert_eq!(projects[0].name, "parser");
         let sessions = load_sessions(&projects[0].path, false).unwrap();
         assert_eq!(sessions.len(), 1);

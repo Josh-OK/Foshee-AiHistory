@@ -616,12 +616,12 @@ fn session_path_for(project_dir: &str, session_id: &str) -> String {
     format!("{SCHEME}{project_dir}{SESSION_SEP}{session_id}")
 }
 
-fn db_path_for(project_dir: &str) -> Result<PathBuf, String> {
+pub(super) fn db_path_for(project_dir: &str) -> Result<PathBuf, String> {
     resolve_db(project_dir, &read_registry())
         .ok_or_else(|| format!("Crush DB not found for project: {project_dir}"))
 }
 
-fn parse_session_path(session_path: &str) -> Result<(String, String), String> {
+pub(super) fn parse_session_path(session_path: &str) -> Result<(String, String), String> {
     let rest = session_path.strip_prefix(SCHEME).unwrap_or(session_path);
     rest.rsplit_once(SESSION_SEP)
         .map(|(dir, id)| (dir.to_string(), id.to_string()))

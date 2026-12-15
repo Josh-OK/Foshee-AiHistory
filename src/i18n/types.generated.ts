@@ -5,8 +5,8 @@
  * 직접 수정하지 마세요.
  *
  * 생성 명령: pnpm run generate:i18n-types
- * 생성 시간: 2026-12-08T11:13:27.320Z
- * 총 키 개수: 2515
+ * 생성 시간: 2026-12-12T13:56:37.294Z
+ * 총 키 개수: 2516
  * Namespace 수: 13
  */
 
@@ -1661,7 +1661,7 @@ export type ErrorKeys =
   | 'error.viewDetails';
 
 /**
- * message namespace의 번역 키 (179개)
+ * message namespace의 번역 키 (180개)
  * 파일: locales/{lang}/message.json
  */
 export type MessageKeys =
@@ -1777,6 +1777,7 @@ export type MessageKeys =
   | 'messageViewer.inlineTokens.label'
   | 'messageViewer.inlineTokens.output'
   | 'messageViewer.loadMoreMessages'
+  | 'messageViewer.loadNewerMessages'
   | 'messageViewer.loadingMessages'
   | 'messageViewer.loadingPreviousMessages'
   | 'messageViewer.messagesShort'
@@ -3754,6 +3755,7 @@ export type TranslationKey =
   | 'messageViewer.inlineTokens.label'
   | 'messageViewer.inlineTokens.output'
   | 'messageViewer.loadMoreMessages'
+  | 'messageViewer.loadNewerMessages'
   | 'messageViewer.loadingMessages'
   | 'messageViewer.loadingPreviousMessages'
   | 'messageViewer.messagesShort'

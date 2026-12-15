@@ -19,6 +19,7 @@
 //! its `slug`, and keeps the original; `migrated_task_ids` lets the Cline
 //! reader leave those tasks to this one.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::opencode::{self, ChildSession, SessionTree};
 use crate::providers::scan_report::ScanReport;
@@ -137,7 +138,7 @@ pub(crate) fn migrated_task_ids() -> HashSet<String> {
 
 /// Rewrite a `kilo://` path into the `opencode://` scheme the shared reader
 /// parses. Paths without the prefix pass through unchanged.
-fn to_store_scheme(path: &str) -> String {
+pub(super) fn to_store_scheme(path: &str) -> String {
     path.strip_prefix(SCHEME)
         .map(|rest| format!("{OPENCODE_SCHEME}{rest}"))
         .unwrap_or_else(|| path.to_string())
@@ -290,24 +291,39 @@ pub fn load_messages_at(base_path: &str, session_path: &str) -> Result<Vec<Claud
 
 /// Search across all Kilo sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base_path = get_base_path().ok_or_else(|| "Kilo not found".to_string())?;
-    search_at(&base_path, query, limit)
+    Ok(search_filtered(&base_path, query, limit, filters))
 }
 
 /// [`search`] against an explicit store root.
 pub fn search_at(base_path: &str, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
-    opencode::search_at(base_path, &db_file(), query, limit)
-        .map(|messages| {
-            messages
-                .into_iter()
-                .map(|mut message| {
-                    message.provider = Some(PROVIDER_ID.to_string());
-                    message.project_path = message.project_path.as_deref().map(to_kilo_scheme);
-                    message
-                })
-                .collect()
-        })
-        .map_err(rebrand_error)
+    Ok(search_filtered(
+        base_path,
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
+    opencode::search_at_filtered(base_path, &db_file(), query, limit, &|message| {
+        message.provider = Some(PROVIDER_ID.to_string());
+        message.project_path = message.project_path.as_deref().map(to_kilo_scheme);
+        filters.matches(message)
+    })
 }
 
 /// Child sessions (subagent runs) of a Kilo session, read from `kilo.db`.
@@ -661,6 +677,10 @@ mod tests {
             assert_eq!(project.name, "app");
             let hit = results.iter().find(|m| m.session_id == session).unwrap();
             assert_eq!(hit.project_path.as_deref(), Some(project.path.as_str()));
+            let query = serde_json::json!({"projectPaths":[project.path]});
+            let scoped = search_filtered(&base, "needle", 1, &SearchFilters::parse(&query));
+            assert_eq!(scoped.len(), 1);
+            assert_eq!(scoped[0].session_id, session);
         }
         assert_ne!(results[0].project_path, results[1].project_path);
     }

@@ -1,5 +1,6 @@
 use super::scan_report::ScanReport;
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::utils::{
     build_provider_message, detect_git_worktree_info, is_symlink,
@@ -258,15 +259,22 @@ fn load_sessions_from_base_path_reporting(
     Ok(sessions)
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let dir = message_dir(&get_base_path()?, session_path).ok()?;
+    Version::file(dir.join(CHAT_HISTORY_FILE))?
+        .optional(dir.join(SUMMARY_FILE))?
+        .optional(dir.join("signals.json"))?
+        .optional(dir.join("updates.jsonl"))?
+        .optional(dir.join("events.jsonl"))
+}
+
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let base = get_base_path().ok_or("Grok base path not found")?;
     load_messages_from_base_path(&base, session_path)
 }
 
-pub fn load_messages_from_base_path(
-    base_path: &str,
-    session_path: &str,
-) -> Result<Vec<ClaudeMessage>, String> {
+fn message_dir(base_path: &str, session_path: &str) -> Result<PathBuf, String> {
     crate::utils::require_absolute_path(base_path, "Grok base path")?;
     let base = Path::new(base_path);
     let session_dir = PathBuf::from(session_path);
@@ -277,7 +285,14 @@ pub fn load_messages_from_base_path(
     if is_symlink(&session_dir) || !session_dir.is_dir() {
         return Err("Grok session path is not a directory".to_string());
     }
+    Ok(session_dir)
+}
 
+pub fn load_messages_from_base_path(
+    base_path: &str,
+    session_path: &str,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let session_dir = message_dir(base_path, session_path)?;
     let session_id = session_dir
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -428,8 +443,16 @@ fn mark_failed_tool_results(session_dir: &Path, messages: &mut [ClaudeMessage]) 
 }
 
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base = get_base_path().ok_or("Grok base path not found")?;
-    search_from_base_path(&base, query, limit)
+    search_filtered(&base, query, limit, filters)
 }
 
 pub fn search_from_base_path(
@@ -437,10 +460,22 @@ pub fn search_from_base_path(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    search_filtered(base_path, query, limit, &SearchFilters::unrestricted())
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
     for project in scan_projects_from_path(base_path)? {
+        if !filters.matches_project(Some(&project.path), Some(&project.name)) {
+            continue;
+        }
         let sessions = match load_sessions_from_base_path(base_path, &project.path, false) {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -463,6 +498,9 @@ pub fn search_from_base_path(
                 }
             };
             for mut message in messages {
+                if !filters.matches_message(&message) {
+                    continue;
+                }
                 if let Some(content) = &message.content {
                     if search_json_value_case_insensitive(content, &query_lower) {
                         message.project_name = Some(project.name.clone());
@@ -480,7 +518,7 @@ pub fn search_from_base_path(
     Ok(results)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SessionInfo {
     session_id: String,
     cwd: Option<String>,
@@ -495,6 +533,23 @@ struct SessionInfo {
 /// A session directory's listing metadata. A session file that cannot be
 /// read is recorded in `report`; one that does not parse is not a session.
 fn extract_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
+    use super::message_source::Version;
+    super::summary_cache::read(
+        PROVIDER_ID,
+        session_dir,
+        || {
+            if is_symlink(session_dir) || !report.is_empty() {
+                return None;
+            }
+            Version::file(session_dir.join(CHAT_HISTORY_FILE))?
+                .optional(session_dir.join(SUMMARY_FILE))?
+                .optional(session_dir.join("signals.json"))
+        },
+        || read_session_info(session_dir, report),
+    )
+}
+
+fn read_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
     if is_symlink(session_dir) || !report.is_dir(session_dir) {
         return None;
     }

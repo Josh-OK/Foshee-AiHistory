@@ -16,13 +16,13 @@ vi.mock("react-i18next", () => {
 });
 vi.mock("@/lib/format/useFormat", () => ({ useFormat: () => ({ count: String, dateTime: () => "date" }) }));
 
-const project = (path: string, provider = "codex", actualPath = path.replace(/^codex:\/\//, "")): ClaudeProject => ({
+const project = (path: string, provider: ClaudeProject["provider"] = "codex", actualPath = path.replace(/^codex:\/\//, "")): ClaudeProject => ({
   path, provider, name: "app", actual_path: actualPath, session_count: 1, message_count: 1,
   last_modified: "2026-08-13T00:00:00Z",
 });
-const hit = (uuid: string, projectPath?: string, provider = "codex"): ClaudeMessage => ({
+const hit = (uuid: string, projectPath?: string, provider: ClaudeProject["provider"] = "codex"): ClaudeMessage => ({
   uuid, projectPath, provider, projectName: "app", sessionId: "shared-id",
-  timestamp: "2026-08-13T00:00:00Z", type: "user", content: `needle ${uuid}`,
+  timestamp: "2026-08-13T00:00:00Z", type: "user", role: "user", content: `needle ${uuid}`,
 });
 const show = (results: ClaudeMessage[]) => render(
   <Command shouldFilter={false}><Command.List>
@@ -50,8 +50,31 @@ describe("palette message project identity", () => {
     expect(screen.getByText("/client-b/app")).toBeInTheDocument();
     expect(screen.queryByText(first.path)).not.toBeInTheDocument();
     expect(screen.queryByText(second.path)).not.toBeInTheDocument();
-    expect(mockApi).toHaveBeenCalledWith("load_provider_sessions", { provider: "codex", projectPath: first.path, excludeSidechain: false });
-    expect(mockApi).toHaveBeenCalledWith("load_provider_sessions", { provider: "codex", projectPath: second.path, excludeSidechain: false });
+    expect(mockApi).toHaveBeenCalledWith("load_provider_sessions", { provider: "codex", projectPath: first.path, excludeSidechain: false, sessionIds: ["shared-id"] });
+    expect(mockApi).toHaveBeenCalledWith("load_provider_sessions", { provider: "codex", projectPath: second.path, excludeSidechain: false, sessionIds: ["shared-id"] });
+  });
+
+  it("requests only distinct result sessions and keeps sidechain titles separate", async () => {
+    const owner = project("codex:///result-subset");
+    state.projects = [owner];
+    mockApi.mockImplementation(async (_command: string, args: { excludeSidechain: boolean }) => [
+      { session_id: "unique", actual_session_id: "shared-id", summary: args.excludeSidechain ? "Main" : "All paths" },
+    ]);
+    const hits = [hit("one", owner.path), hit("two", owner.path)];
+    const first = show(hits);
+    expect(await screen.findAllByText("All paths")).toHaveLength(2);
+    expect(mockApi).toHaveBeenCalledExactlyOnceWith("load_provider_sessions", {
+      provider: "codex", projectPath: owner.path, excludeSidechain: false, sessionIds: ["shared-id"],
+    });
+    first.unmount();
+    state.excludeSidechain = true;
+    try {
+      show(hits);
+      expect(await screen.findAllByText("Main")).toHaveLength(2);
+      expect(mockApi).toHaveBeenCalledTimes(2);
+    } finally {
+      state.excludeSidechain = false;
+    }
   });
 
   it("shows no location under a group whose label is unique", async () => {
@@ -80,8 +103,8 @@ describe("palette message project identity", () => {
   it("qualifies title caches by provider even when paths and session IDs match", async () => {
     const path = "/provider-shared/app";
     state.projects = [project(path, "codex"), project(path, "claude")];
-    mockApi.mockImplementation(async (command: string) => [
-      { session_id: "shared-id", summary: command === "load_provider_sessions" ? "Codex title" : "Claude title" },
+    mockApi.mockImplementation(async (_command: string, args: { provider: string }) => [
+      { session_id: "shared-id", summary: args.provider === "codex" ? "Codex title" : "Claude title" },
     ]);
     show([hit("codex", path), hit("claude", path, "claude")]);
     expect(await screen.findByText("Codex title")).toBeInTheDocument();

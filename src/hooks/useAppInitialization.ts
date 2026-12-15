@@ -4,7 +4,7 @@ import { useLanguageStore } from "@/store/useLanguageStore";
 import { listenForSettingChanges, listenForUserMetadataChanges } from "@/services/settingsSync";
 import { type SupportedLanguage } from "@/i18n";
 import { useTranslation } from "react-i18next";
-import { useFileWatcher } from "./useFileWatcher";
+import { useFileWatcher, type FileWatcherEvent } from "./useFileWatcher";
 import { useRefreshOnWatchResume } from "./useRefreshOnWatchResume";
 import { useEffectiveHighContrast } from "./useHighContrast";
 import { isLiveRefreshOn } from "@/types";
@@ -37,8 +37,8 @@ export function useAppInitialization(deps: {
   const triggerSessionRefresh = useAppStore((s) => s.triggerSessionRefresh);
 
   const handleSessionChanged = useCallback(
-    (event: { projectPath: string; sessionPath: string }) => {
-      triggerSessionRefresh(event.projectPath, event.sessionPath);
+    (event: FileWatcherEvent) => {
+      triggerSessionRefresh(event.projectPath, event.sessionPath, event.journalAgeMs);
     },
     [triggerSessionRefresh]
   );

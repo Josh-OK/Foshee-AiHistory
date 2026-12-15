@@ -9,6 +9,7 @@ type OffsetObserver = {
   instance: TranscriptVirtualizer;
   element: HTMLElement | null;
   generation: number;
+  physical: number;
   deliver: (offset: number, scrolling: boolean) => void;
 };
 
@@ -80,22 +81,24 @@ export function useTranscriptWheelTransaction(owner?: unknown, onRelease?: () =>
   const deliverOffset = useRef<OffsetObserver | null>(null);
   const generation = useRef(0);
   const observeOffset = useCallback<typeof observeElementOffset<HTMLElement>>((instance, callback) => {
-    const observer = { instance, element: instance.scrollElement, generation: ++generation.current, deliver: callback };
+    const observer = {
+      instance, element: instance.scrollElement, generation: ++generation.current, deliver: callback,
+      physical: instance.scrollElement?.scrollTop ?? instance.scrollOffset ?? 0,
+    };
     cancelPending.current();
     deliverOffset.current = observer;
-    let lastObservedOffset = observer.element?.scrollTop ?? instance.scrollOffset ?? 0;
     const cleanup = observeElementOffset(instance, (offset, scrolling) => {
       if (deliverOffset.current !== observer) return;
       const previous = lastRelease.current;
       const releaseEcho = previous?.element === observer.element && previous.physical === offset;
-      if (!active.current && offset !== lastObservedOffset && !releaseEcho) {
+      if (!active.current && offset !== observer.physical && !releaseEcho) {
         // Invalidate before core can synchronously commit and replace listeners.
         // An unchanged scroll-end notification or our own release echo is not
         // a new user input and must not discard the next queued wheel.
         cancelPending.current();
         lastRelease.current = null;
       }
-      lastObservedOffset = offset;
+      observer.physical = offset;
       const normal = instance.options.onChange;
       const frame = committed.current;
       if (active.current || !scrolling || instance.isScrolling || !frame || !normal) {
@@ -131,13 +134,23 @@ export function useTranscriptWheelTransaction(owner?: unknown, onRelease?: () =>
         lastRelease.current = null;
       }
       elementScroll(offset, options, instance);
-      // Core's ordinary size correction is not a keyboard/jump interruption.
-      // Keep its fraction and recognize its native echo without losing input.
-      if (anchor && element?.isConnected && deliverOffset.current === observer &&
-          observer?.instance === instance && selection.current === owner &&
-          instance.scrollElement === element && instance.options.count === count &&
-          instance.options.scrollMargin === margin) {
+      if (!element?.isConnected || !observer || deliverOffset.current !== observer ||
+          observer.instance !== instance || observer.element !== element || selection.current !== owner ||
+          instance.scrollElement !== element || instance.options.count !== count ||
+          instance.options.scrollMargin !== margin) return;
+      if (anchor) {
+        // A size correction retains its fraction and its native echo.
         lastRelease.current = { element, physical: element.scrollTop, logical: offset + (options.adjustments ?? 0) };
+      } else if (options.behavior !== "smooth") {
+        // A backward jump puts the old visible rows BELOW the new anchor.
+        // WebKit can resize those rows before reporting the scroll. Let core
+        // see the clamped destination now, or it compensates above the old
+        // offset and undoes the jump. A forward jump keeps earlier rows
+        // above the anchor and follows the normal native measurement path.
+        observer.physical = element.scrollTop;
+        if (instance.scrollOffset !== null && observer.physical < instance.scrollOffset) {
+          observer.deliver(observer.physical, false);
+        }
       }
     }
   }, []);

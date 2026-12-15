@@ -8,8 +8,9 @@
  * - fetchFullSessionMessages returns the complete session and caches per key
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { create } from "zustand";
+import { createWatcherSlice, type WatcherSlice } from "../store/slices/watcherSlice";
 import { groupTurns } from "../components/MessageNavigator/outline/groupTurns";
 import { getFilteredClassifiedMessages } from "../components/MessageNavigator/classifiedRows";
 import { buildTranscriptItems } from "../components/transcript/transcriptItems";
@@ -60,7 +61,11 @@ vi.mock("../services/analyticsApi", () => ({
 // Test store + fixtures
 // ---------------------------------------------------------------------------
 
-type TestStore = MessageSlice & {
+type TestStore = MessageSlice & WatcherSlice & {
+  sessionSearch: { query: string };
+  setSessionSearchQuery: ReturnType<typeof vi.fn>;
+  invalidateRecentEdits: ReturnType<typeof vi.fn>;
+  sessions: ClaudeSession[];
   selectedSession: ClaudeSession | null;
   excludeSidechain: boolean;
   showSystemMessages: boolean;
@@ -72,20 +77,26 @@ type TestStore = MessageSlice & {
 };
 
 const createTestStore = () =>
-  create<TestStore>()((set, get) => ({
-    selectedSession: null,
-    excludeSidechain: true,
-    showSystemMessages: false,
-    setError: vi.fn(),
-    setSelectedSession: (s) => set({ selectedSession: s }),
-    resetMessageFilter: vi.fn(),
-    selectedProject: null,
-    dateFilter: { start: null, end: null },
-    ...createMessageSlice(
-      set as Parameters<typeof createMessageSlice>[0],
-      get as Parameters<typeof createMessageSlice>[1],
-    ),
-  }));
+  create<TestStore>()((set, get, api) => {
+    // Both slices share the same partial store and real Zustand API.
+    const args = [set, get, api] as unknown as Parameters<typeof createMessageSlice>;
+    return {
+      sessions: [],
+      selectedSession: null,
+      excludeSidechain: true,
+      showSystemMessages: false,
+      setError: vi.fn(),
+      setSelectedSession: (s) => set({ selectedSession: s }),
+      resetMessageFilter: vi.fn(),
+      selectedProject: null,
+      dateFilter: { start: null, end: null },
+      sessionSearch: { query: "" },
+      setSessionSearchQuery: vi.fn(),
+      invalidateRecentEdits: vi.fn(),
+      ...createWatcherSlice(...args),
+      ...createMessageSlice(...args),
+    };
+  });
 
 const makeSession = (overrides: Partial<ClaudeSession> = {}): ClaudeSession =>
   ({
@@ -111,6 +122,14 @@ const makeMessage = (uuid: string): ClaudeMessage =>
     type: "user",
     content: `content-${uuid}`,
   }) as unknown as ClaudeMessage;
+
+const taskStart = (uuid: string): ClaudeMessage => ({
+  uuid,
+  sessionId: "s",
+  timestamp: "2026-01-01T12:00:00Z",
+  type: "progress",
+  data: { type: "waiting_for_task", status: "started", taskId: "g" },
+});
 
 /** A fake backing store of N chronological messages (uuid-1 .. uuid-N). */
 const makeBackend = (total: number) => {
@@ -150,6 +169,9 @@ const installBackend = (backend: ReturnType<typeof makeBackend>) => {
         return Promise.resolve(
           idx === -1 ? null : backend.all.length - 1 - idx,
         );
+      }
+      if (cmd === "get_conversation_branches") {
+        return Promise.resolve({ points: [], options: [], membership: {} });
       }
       if (cmd === "get_session_subagents") return Promise.resolve([]);
       return Promise.reject(new Error(`unexpected: ${cmd}`));
@@ -300,7 +322,7 @@ describe("messageSlice — chat-style pagination", () => {
   it("retains a loaded Codex start for outline/model/export while hiding its progress row", async () => {
     const turn = { started: { type: "task_started", turn_id: "g" }, context: { turn_id: "g" } };
     const withTurn = (message: ClaudeMessage): ClaudeMessage => ({ ...message, provider: "codex", codexEvidence: { turn } });
-    const source = [withTurn({ ...user("start"), type: "progress", role: "system", data: { type: "waiting_for_task", status: "started", taskId: "g" } }), withTurn(user("context", "<environment_context>cwd</environment_context>")), withTurn(tool("work"))];
+    const source = [withTurn(taskStart("start")), withTurn(user("context", "<environment_context>cwd</environment_context>")), withTurn(tool("work"))];
     const backend = makeBackend(3);backend.all.splice(0, 3, ...source);installBackend(backend);
     const store = createTestStore();
     await store.getState().selectSession(makeSession({provider: "codex"}));
@@ -325,7 +347,7 @@ describe("messageSlice — chat-style pagination", () => {
         ...(input ? { input: { type: "user_message", message: "Typed prompt" } } : {}),
       } },
     });
-    const start = withTurn({ ...user("boundary-start"), type: "progress", role: "system", data: { type: "waiting_for_task", status: "started", taskId: "g" } }, "g");
+    const start = withTurn(taskStart("boundary-start"), "g");
     const context = withTurn(user("boundary-context", "<environment_context>cwd</environment_context>"), "g");
     const source = [
       withTurn(user("human", "Typed prompt"), "h", true),
@@ -352,6 +374,29 @@ describe("messageSlice — chat-style pagination", () => {
     expect(visible.map(m => m.uuid)).toEqual(source.filter(m => showSystemMessages || m.type !== "progress").map(m => m.uuid));
     expect(store.getState().pagination).toMatchObject({ currentOffset: source.length, totalCount: source.length, hasMore: false, isLoadingMore: false });
   });
+
+  it.each(["cursor", "cline", "zed", "amazonq", "kiro"] as const)(
+    "uses the %s page total for the open row without fetching the full transcript",
+    async (provider) => {
+      const store = createTestStore();
+      const session = makeSession({ provider, message_count: provider === "cline" ? 2 : provider === "amazonq" || provider === "kiro" ? 261 : 0 });
+      const other = makeSession({ provider, file_path: "/other/log" });
+      store.setState({ sessions: [other, session] });
+      installBackend(makeBackend(260));
+
+      await store.getState().selectSession(session);
+      expect(store.getState().sessions[0]).toBe(other);
+      expect(store.getState().sessions[1]?.message_count).toBe(260);
+      expect(store.getState().selectedSession?.message_count).toBe(260);
+      expect(store.getState().messages).toHaveLength(MESSAGE_PAGE_SIZE);
+
+      installBackend(makeBackend(262));
+      await store.getState().reloadCurrent("watcher");
+      expect(store.getState().sessions[1]?.message_count).toBe(262);
+      expect(store.getState().selectedSession?.message_count).toBe(262);
+      expect(mockApi.mock.calls.some(([cmd]) => cmd === "load_provider_messages")).toBe(false);
+    }
+  );
 
   it("selectSession loads only the newest window", async () => {
     const store = createTestStore();
@@ -411,6 +456,14 @@ describe("messageSlice — chat-style pagination", () => {
 
     const uuids = store.getState().messages.map((m) => m.uuid);
     expect(new Set(uuids).size).toBe(uuids.length); // no duplicates
+    expect(store.getState().messages).toEqual(backend.all);
+    expect(store.getState().pagination).toMatchObject({
+      newerOffset: 10, currentOffset: 310, hasMore: false, totalCount: 310,
+    });
+    expect(await store.getState().fetchFullSessionMessages()).toEqual(grown.all);
+    await store.getState().loadNewerMessages();
+    expect(store.getState().messages).toEqual(grown.all);
+    expect(store.getState().pagination.newerOffset ?? 0).toBe(0);
   });
 
   it("in-place reload preserves the paged-in window span", async () => {
@@ -450,6 +503,238 @@ describe("messageSlice — chat-style pagination", () => {
     expect(store.getState().pagination.currentOffset).toBeGreaterThanOrEqual(
       900 - 100 + 1,
     );
+  });
+
+  it("loads a distant hit in one window and pages both ways without gaps", async () => {
+    const store = createTestStore();
+    const backend = makeBackend(10000);
+    installBackend(backend);
+    await store.getState().selectSession(makeSession());
+    mockApi.mockClear();
+
+    expect(await store.getState().ensureMessageLoaded("uuid-5000")).toBe(true);
+    const pages = () => mockApi.mock.calls.filter(([cmd]) => cmd === "load_provider_messages_paginated");
+    expect(pages()).toHaveLength(1);
+    expect(pages()[0]?.[1]).toMatchObject({ offset: 4900, limit: MESSAGE_PAGE_SIZE });
+    expect(store.getState().messages).toEqual(backend.all.slice(4900, 5100));
+    await Promise.all([store.getState().loadMoreMessages(), store.getState().loadNewerMessages()]);
+    expect(store.getState().messages).toEqual(backend.all.slice(4700, 5300));
+    expect(store.getState().pagination).toMatchObject({
+      newerOffset: 4700, currentOffset: 5300, totalCount: 10000, hasMore: true,
+    });
+  });
+
+  it("keeps a deep window anchored on append and exports the unseen newer side", async () => {
+    const store = createTestStore();
+    const backend = makeBackend(10000);
+    installBackend(backend);
+    await store.getState().selectSession(makeSession());
+    expect(await store.getState().ensureMessageLoaded("uuid-1")).toBe(true);
+    expect(store.getState().pagination.hasMore).toBe(false);
+    expect(store.getState().messages).toEqual(backend.all.slice(0, MESSAGE_PAGE_SIZE));
+    const grown = makeBackend(10010);
+    installBackend(grown);
+    mockApi.mockClear();
+
+    await store.getState().reloadCurrent("watcher");
+    expect(mockApi.mock.calls.filter(([cmd]) => cmd === "load_provider_messages_paginated").length)
+      .toBeLessThanOrEqual(2);
+    expect(store.getState().messages).toEqual(grown.all.slice(0, MESSAGE_PAGE_SIZE));
+    expect(store.getState().pagination.newerOffset).toBe(9810);
+    expect(await store.getState().fetchFullSessionMessages()).toHaveLength(10010);
+    expect(await store.getState().ensureMessageLoaded("uuid-10010")).toBe(true);
+    expect(store.getState().messages).toEqual(grown.all.slice(-MESSAGE_PAGE_SIZE));
+    expect(store.getState().pagination.newerOffset ?? 0).toBe(0);
+  });
+
+  describe("returning to live logs with a deferred file change", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    const pages = () => mockApi.mock.calls.filter(([cmd]) => cmd === "load_provider_messages_paginated");
+    const change = async (store: ReturnType<typeof createTestStore>) => {
+      await store.getState().triggerSessionRefresh("/proj", makeSession().file_path);
+    };
+    const reading = async () => {
+      const store = createTestStore();
+      installBackend(makeBackend(2000));
+      await store.getState().selectSession(makeSession());
+      expect(await store.getState().ensureMessageLoaded("uuid-400")).toBe(true);
+      await store.getState().loadMoreMessages();
+      expect(await store.getState().fetchFullSessionMessages()).toHaveLength(2000);
+      store.getState().setActiveSessionNearBottom(false);
+      await change(store);
+      await vi.advanceTimersByTimeAsync(2000);
+      installBackend(makeBackend(2001));
+      mockApi.mockClear();
+      return store;
+    };
+
+    it("reads the newest page once, including forks, search and export invalidation", async () => {
+      const store = await reading();
+      store.setState({ sessionSearch: { query: "content" } });
+      await store.getState().loadNewerMessages(true);
+      store.getState().setActiveSessionNearBottom(true);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(pages()).toHaveLength(1);
+      expect(pages()[0]?.[1]).toMatchObject({ offset: 0, limit: MESSAGE_PAGE_SIZE });
+      expect(store.getState().messages.at(-1)?.uuid).toBe("uuid-2001");
+      expect(store.getState().messageUpdateKind).toBe("replace");
+      expect(mockApi.mock.calls.filter(([cmd]) => cmd === "get_conversation_branches")).toHaveLength(1);
+      expect(store.getState().setSessionSearchQuery).toHaveBeenCalledExactlyOnceWith("content", "watcher");
+      expect(store.getState().invalidateRecentEdits).toHaveBeenCalledTimes(1);
+      expect(await store.getState().fetchFullSessionMessages()).toHaveLength(2001);
+    });
+
+    it("does not consume a write that arrives while the jump is in flight", async () => {
+      const store = await reading();
+      const release = deferNextPage();
+      const request = store.getState().loadNewerMessages(true);
+      await Promise.resolve();
+      expect(pages()).toHaveLength(1);
+      installBackend(makeBackend(2002));
+      await change(store);
+      release(makeBackend(2001).page({ offset: 0, limit: MESSAGE_PAGE_SIZE }));
+      await request;
+      expect(store.getState().messages.at(-1)?.uuid).toBe("uuid-2001");
+      store.getState().setActiveSessionNearBottom(true);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(pages()).toHaveLength(2);
+      expect(store.getState().messages.at(-1)?.uuid).toBe("uuid-2002");
+    });
+
+    it("lets a replacement session own the screen when a stale jump returns", async () => {
+      const store = await reading();
+      const release = deferNextPage();
+      const request = store.getState().loadNewerMessages(true);
+      await Promise.resolve();
+      expect(pages()).toHaveLength(1);
+      const other = makeSession({ file_path: "/tmp/other.jsonl", session_id: "other" });
+      installBackend(makeBackend(19));
+      await store.getState().selectSession(other);
+      release(makeBackend(2001).page({ limit: MESSAGE_PAGE_SIZE }));
+      await request;
+      store.getState().setActiveSessionNearBottom(true);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(store.getState().selectedSession).toBe(other);
+      expect(store.getState().messages).toHaveLength(19);
+      expect(store.getState().pagination.isLoadingMore).toBe(false);
+      expect(pages()).toHaveLength(2);
+    });
+
+    it("keeps the old window and the pending change if the jump fails", async () => {
+      const store = await reading();
+      const old = store.getState().messages;
+      mockApi.mockRejectedValueOnce(new Error("temporary read failure"));
+      await store.getState().loadNewerMessages(true);
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+      expect(store.getState().messages).toBe(old);
+      expect(store.getState().pagination.isLoadingMore).toBe(false);
+      await store.getState().loadNewerMessages(true);
+      expect(store.getState().messages.at(-1)?.uuid).toBe("uuid-2001");
+      expect(store.getState().invalidateRecentEdits).toHaveBeenCalledTimes(1);
+      store.getState().setActiveSessionNearBottom(true);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(pages()).toHaveLength(2);
+      expect(store.getState().invalidateRecentEdits).toHaveBeenCalledTimes(1);
+    });
+
+    it("can page back inside a jump if the resumed branch ends before the newest window", async () => {
+      const store = await reading();
+      const tail = makeBackend(2001).all.slice(-MESSAGE_PAGE_SIZE);
+      mockApi.mockResolvedValueOnce(makeBackend(2001).page({ limit: MESSAGE_PAGE_SIZE }));
+      mockApi.mockResolvedValueOnce({
+        points: [{ parentUuid: "fork", optionIds: [0, 1], defaultOption: 0, parentOption: null }],
+        options: [
+          { point: 0, headUuid: "uuid-2", anchorUuid: "uuid-2" },
+          { point: 0, headUuid: "uuid-1802", anchorUuid: "uuid-1802" },
+        ],
+        membership: Object.fromEntries(tail.map(({ uuid }) => [uuid, 1])),
+      });
+      await store.getState().loadNewerMessages(true);
+      expect(pages().map(([, args]) => args.offset)).toEqual([0, MESSAGE_PAGE_SIZE]);
+      expect(store.getState().isLoadingMessages).toBe(false);
+    });
+  });
+
+  it("a direct end jump supersedes a slow search lookup even within one session", async () => {
+    const store = createTestStore();
+    const backend = makeBackend(10000);
+    installBackend(backend);
+    await store.getState().selectSession(makeSession());
+    expect(await store.getState().ensureMessageLoaded("uuid-1")).toBe(true);
+    let resolve!: (value: number) => void;
+    mockApi.mockReturnValueOnce(new Promise<number>((done) => { resolve = done; }));
+    const pending = store.getState().ensureMessageLoaded("uuid-5000");
+    await store.getState().loadNewerMessages(true);
+    resolve(5000);
+    expect(await pending).toBe(false);
+    expect(store.getState().messages).toEqual(backend.all.slice(-MESSAGE_PAGE_SIZE));
+  });
+
+  it("returns to the newest page if a truncated transcript has lost the historical anchor", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(10000));
+    await store.getState().selectSession(makeSession());
+    expect(await store.getState().ensureMessageLoaded("uuid-5000")).toBe(true);
+    const replaced = makeBackend(50);
+    installBackend(replaced);
+    await store.getState().reloadCurrent("watcher");
+    expect(store.getState().messages).toEqual(replaced.all);
+    expect(store.getState().pagination.newerOffset ?? 0).toBe(0);
+    expect(store.getState().pagination).toMatchObject({
+      currentOffset: 50, totalCount: 50, hasMore: false,
+    });
+  });
+
+  it("keeps the old window when the target merged away or a later session owns it", async () => {
+    const store = createTestStore();
+    const backend = makeBackend(10000);
+    installBackend(backend);
+    await store.getState().selectSession(makeSession());
+    const old = store.getState().messages;
+    mockApi.mockResolvedValueOnce(9000);
+    expect(await store.getState().ensureMessageLoaded("merged-away")).toBe(false);
+    expect(store.getState().messages).toBe(old);
+
+    let resolve!: (value: number) => void;
+    mockApi.mockReturnValueOnce(new Promise<number>((done) => { resolve = done; }));
+    const pending = store.getState().ensureMessageLoaded("uuid-10");
+    await store.getState().selectSession(makeSession({ file_path: "/tmp/other.jsonl" }));
+    const other = store.getState().messages;
+    resolve(9990);
+    expect(await pending).toBe(false);
+    expect(store.getState().messages).toBe(other);
+  });
+
+  it("uses one tail page only after the reader verifies a complete append", async () => {
+    const store = createTestStore();
+    const install = (total: number, id: string, parent?: string) => {
+      const backend = makeBackend(total);
+      const page = backend.page;
+      backend.page = (args) => ({ ...page(args), revision: { id, appended_to: parent } });
+      installBackend(backend);
+      return backend;
+    };
+    install(2000, "initial");
+    await store.getState().selectSession(makeSession());
+    for (let i = 0; i < 5; i++) await store.getState().loadMoreMessages();
+    expect(store.getState().messages).toHaveLength(1200);
+    const pages = () => mockApi.mock.calls.filter(([cmd]) => cmd === "load_provider_messages_paginated");
+    const grown = install(2001, "growth", "initial");
+    mockApi.mockClear();
+    await store.getState().reloadCurrent("watcher");
+    expect(pages()).toHaveLength(1);
+    expect(store.getState().messages).toEqual(grown.all.slice(-1200));
+    expect(store.getState().pagination.currentOffset).toBe(1200);
+
+    // Same path, new contents. An unverified revision must not retain the old prefix.
+    const replaced = install(2002, "rewrite");
+    replaced.all[900] = makeMessage("changed");
+    mockApi.mockClear();
+    await store.getState().reloadCurrent("watcher");
+    expect(pages()).toHaveLength(3);
+    expect(store.getState().messages).toEqual(replaced.all.slice(-1200));
   });
 
   it("ensureMessageLoaded returns false for an unknown uuid without looping", async () => {

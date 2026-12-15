@@ -48,6 +48,8 @@
 //! content, and is skipped. Parsing is tolerant: malformed lines are
 //! skipped, never propagated as scan errors.
 
+use super::search_hits::{by_timestamp, RankedHits};
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::utils::{build_provider_message, is_symlink, search_json_value_case_insensitive};
@@ -176,6 +178,29 @@ pub(crate) fn owns_session_path(session_path: &str) -> bool {
     validate_session_dir(&root, session_path).is_ok()
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    wire_version(&validate_session_dir(&default_root()?, session_path).ok()?)
+}
+
+/// A wire can reference content-addressed images. Track edits to old
+/// blobs as well as creation of previously unresolved references.
+fn wire_version(dir: &Path) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let mut inputs = vec![main_wire_path(dir)?];
+    let blobs = blobs_dir_for(dir)?;
+    if blobs.try_exists().ok()? {
+        for entry in fs::read_dir(blobs).ok()? {
+            let file = entry.ok()?;
+            if !file.file_type().ok()?.is_file() {
+                return None;
+            }
+            inputs.push(file.path());
+        }
+        inputs[1..].sort_unstable();
+    }
+    Version::files(inputs)?.optional(dir.join(STATE_FILE))
+}
+
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     let root = default_root().ok_or("Kimi Code root not found")?;
     load_messages_from_root(&root, session_path)
@@ -184,9 +209,17 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 /// Content search across kimi-code conversations. Tolerant: errors degrade
 /// to an empty result set.
 pub fn search(query: &str, limit: usize) -> Vec<ClaudeMessage> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(super) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     default_root()
         .and_then(|root| sessions_root(&root))
-        .map(|root| search_from_root(&root, query, limit))
+        .map(|root| search_from_root(&root, query, limit, filters))
         .unwrap_or_default()
 }
 
@@ -297,15 +330,19 @@ pub(crate) fn search_from_root(
     sessions_root: &Path,
     query: &str,
     limit: usize,
+    filters: &SearchFilters<'_>,
 ) -> Vec<ClaudeMessage> {
     let query_lower = query.to_lowercase();
     let workspace_index = read_workspace_index(sessions_root.parent().unwrap_or(sessions_root));
 
-    let mut results = Vec::new();
+    let mut results = RankedHits::new(limit, filters, by_timestamp);
     let unreported = ScanReport::default();
     for workspace_dir in list_workspace_dirs(sessions_root, &unreported) {
         let (project_name, _) = workspace_root(&workspace_dir, &workspace_index);
         let project_path = project_path_for(&workspace_dir);
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         for session_dir in list_session_dirs(&workspace_dir, &unreported) {
             let Some(session) = build_session(&session_dir, &unreported) else {
                 continue;
@@ -318,14 +355,14 @@ pub(crate) fn search_from_root(
                     message.project_name = Some(project_name.clone());
                     message.project_path = Some(project_path.clone());
                     results.push(message);
-                    if results.len() >= limit {
-                        return results;
+                    if results.source_full() {
+                        return results.into_candidates();
                     }
                 }
             }
         }
     }
-    results
+    results.into_candidates()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2172,14 +2209,25 @@ mod tests {
             &full_turn_wire(),
         );
 
-        let results = search_from_root(&sessions_root(&root), "main.rs", 10);
+        let results = search_from_root(
+            &sessions_root(&root),
+            "main.rs",
+            10,
+            &SearchFilters::unrestricted(),
+        );
         // Both the tool args and the closing assistant text match.
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
             .all(|message| message.project_name.as_deref() == Some("demo-project")));
 
-        assert!(search_from_root(&sessions_root(&root), "no-such-token", 10).is_empty());
+        assert!(search_from_root(
+            &sessions_root(&root),
+            "no-such-token",
+            10,
+            &SearchFilters::unrestricted()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -2215,7 +2263,7 @@ mod tests {
             })
             .collect();
 
-        let results = search_from_root(&sessions, "main.rs", 10);
+        let results = search_from_root(&sessions, "main.rs", 10, &SearchFilters::unrestricted());
         assert_eq!(results.len(), 4);
         for hit in &results {
             let expected = session_project
@@ -2395,7 +2443,16 @@ mod tests {
         fs::create_dir_all(&blobs).expect("create blobs dir");
         fs::write(blobs.join("deadbeef"), [0x89u8, 0x50, 0x4e, 0x47]).expect("write blob");
 
-        let hits = search_from_root(&sessions, "needle", 10);
+        let version = || wire_version(&session_dir);
+        let with_image = version().unwrap();
+        fs::write(blobs.join("deadbeef"), [1, 2]).unwrap();
+        assert_ne!(version().unwrap(), with_image);
+        let updated = version().unwrap();
+        fs::remove_file(blobs.join("deadbeef")).unwrap();
+        assert_ne!(version().unwrap(), updated);
+        fs::write(blobs.join("deadbeef"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
+
+        let hits = search_from_root(&sessions, "needle", 10, &SearchFilters::unrestricted());
         let parts = hits[0]
             .content
             .as_ref()
@@ -2661,7 +2718,12 @@ mod tests {
             Some("Managed workspace sample")
         );
 
-        let hits = search_from_root(&sessions_root(&root), "math.js", 10);
+        let hits = search_from_root(
+            &sessions_root(&root),
+            "math.js",
+            10,
+            &SearchFilters::unrestricted(),
+        );
         assert!(!hits.is_empty(), "search reads wm_ workspaces too");
         assert!(hits
             .iter()

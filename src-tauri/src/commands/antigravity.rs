@@ -765,23 +765,6 @@ pub(crate) fn load_conversation_summaries_map(
         }
     }
 
-    // A column older stores may lack: the statement then fails and no row is
-    // marked.
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT conversation_id FROM conversation_summaries \
-         WHERE source = 'CORTEX_TRAJECTORY_SOURCE_CLI'",
-    ) {
-        if let Ok(mut rows) = stmt.query([]) {
-            while let Ok(Some(row)) = rows.next() {
-                if let Ok(conv_id) = row.get::<_, String>(0) {
-                    if let Some(entry) = map.get_mut(&conv_id) {
-                        entry.from_cli = true;
-                    }
-                }
-            }
-        }
-    }
-
     if let Ok(mut stmt) =
         conn.prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
     {
@@ -826,6 +809,25 @@ pub(crate) fn load_conversation_summaries_map(
                         .ok()
                         .flatten()
                         .and_then(|raw| normalize_workspace_uri(&raw));
+                }
+            }
+        }
+    }
+
+    // Mark mirrors after all workspace fallbacks populated the map.
+    // Some stores have workspace_uris and source but no preview or times.
+    // A column older stores may lack: the statement then fails and no row is
+    // marked.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id FROM conversation_summaries \
+         WHERE source = 'CORTEX_TRAJECTORY_SOURCE_CLI'",
+    ) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(conv_id) = row.get::<_, String>(0) {
+                    if let Some(entry) = map.get_mut(&conv_id) {
+                        entry.from_cli = true;
+                    }
                 }
             }
         }
