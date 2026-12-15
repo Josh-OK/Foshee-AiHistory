@@ -16,6 +16,7 @@ on:
       - "src/types/updateSettings.ts"
       - "src/utils/updateSettings.ts"
       - "src/test/SimpleUpdateManager.test.tsx"
+      - "src/test/SimpleUpdateModal.test.tsx"
       - "src/test/updateFlow.integration.test.tsx"
       - "src/test/updateSettings.test.ts"
       - "src/test/setup.ts"
@@ -23,6 +24,9 @@ on:
       - "package.json"
       - "pnpm-lock.yaml"
       - ".github/workflows/update-flow-tests.yml"
+      - ".github/workflows/updater-release.yml"
+      - ".github/workflows/updater-release-retry.yml"
+      - ".github/scripts/release-notes*.cjs"
 
   pull_request:
     branches: [main, develop]
@@ -54,10 +58,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test desktop and GitHub release notes
+        run: node --test .github/scripts/release-notes.test.cjs
+
       - name: Run update-focused tests
         run: >-
           pnpm -s vitest run
           src/test/updateFlow.integration.test.tsx
           src/test/SimpleUpdateManager.test.tsx
+          src/test/SimpleUpdateModal.test.tsx
           src/hooks/useUpdater.test.ts
           src/test/updateSettings.test.ts
