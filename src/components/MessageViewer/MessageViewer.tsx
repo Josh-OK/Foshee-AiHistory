@@ -5,6 +5,8 @@
  * Uses @tanstack/react-virtual for efficient rendering of large message lists.
  */
 
+import { occurrenceAt, occurrenceCount } from "@/utils/sessionMatches";
+import { hasUnloadedMessages } from "@/utils/pagination";
 import { CodexFileChangeProvider } from "../transcript/CodexFileChanges";
 import { useRef, useCallback, useMemo, useState, useEffect, useLayoutEffect, memo } from "react";
 import { OverlayScrollbarsComponent, type OverlayScrollbarsComponentRef } from "overlayscrollbars-react";
@@ -62,6 +64,12 @@ import { isPromptHistorySession } from "@/utils/promptHistory";
 import { useFilterReadingPosition } from "./hooks/useFilterReadingPosition";
 import { isZeroHeightMessageRow } from "./helpers/heightEstimation";
 import { branchSwitchesByMessage, type BranchSwitch } from "@/utils/conversationBranches";
+
+const PAGE_BUTTON_CLASS = cn(
+  "inline-flex items-center gap-2 px-3 py-1.5 text-body rounded-md",
+  "text-muted-foreground bg-muted/50 hover:bg-muted transition-colors",
+  "disabled:opacity-60 disabled:cursor-default",
+);
 
 const NO_BRANCH_SWITCHES: ReadonlyMap<string, BranchSwitch[]> = new Map();
 
@@ -272,6 +280,8 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
   // Message pagination state + actions (store holds a chat-style window)
   const pagination = useAppStore((s) => s.pagination);
   const loadMoreMessages = useAppStore((s) => s.loadMoreMessages);
+  const loadNewerMessages = useAppStore((s) => s.loadNewerMessages);
+  const newerOffset = pagination.newerOffset ?? 0;
   const ensureMessageLoaded = useAppStore((s) => s.ensureMessageLoaded);
   const fetchFullSessionMessages = useAppStore((s) => s.fetchFullSessionMessages);
   // Selectors, not a destructured useAppStore() call, so existing test
@@ -292,7 +302,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
   // Export must cover the COMPLETE session even when only a window is
   // loaded — fetch the full message list and apply the same display filter.
   const resolveExportMessages = useCallback(async () => {
-    if (!useAppStore.getState().pagination.hasMore) return displayMessages;
+    if (!hasUnloadedMessages(useAppStore.getState().pagination)) return displayMessages;
     const fullMessages = await fetchFullSessionMessages();
     return applyMessageDisplayFilter(fullMessages, messageFilter, { inSubagent: isInSubagent });
   }, [displayMessages, fetchFullSessionMessages, messageFilter, isInSubagent]);
@@ -328,13 +338,16 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
   const [captureToast, setCaptureToast] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
   // Search state management
+  const canPage = hasUnloadedMessages(pagination);
   const {
     searchQuery,
     isSearchPending,
+    setSearchQuery,
     handleSearchInput,
     handleClearSearch: handleClearSearchState,
   } = useSearchState({
     onSearchChange,
+    paged: canPage,
     resetKey: `${activeDocumentId ?? ""}:${selectedSession?.session_id ?? ""}`,
   });
 
@@ -343,37 +356,36 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     return new Set(sessionSearch.matches?.map(m => m.messageUuid) || []);
   }, [sessionSearch.matches]);
 
-  // 현재 매치 정보 (UUID와 메시지 내 인덱스)
+  const totalMatches = occurrenceCount(sessionSearch.matches ?? []);
+  const noSearchResults = !!sessionSearch.query && !sessionSearch.isSearching &&
+    !isSearchPending && totalMatches === 0;
+
+  // The store replaces sessionSearch on explicit navigation, even when
+  // wrapping to the only hit. Replacing a message page leaves it alone.
   const currentMatch = useMemo(() => {
     if (sessionSearch.currentMatchIndex >= 0 && sessionSearch.matches?.length > 0) {
-      const match = sessionSearch.matches[sessionSearch.currentMatchIndex];
+      const match = occurrenceAt(sessionSearch.matches, sessionSearch.currentMatchIndex);
       return match ? {
         messageUuid: match.messageUuid,
         matchIndex: match.matchIndex,
       } : null;
     }
     return null;
-  }, [sessionSearch.currentMatchIndex, sessionSearch.matches]);
+  }, [sessionSearch]);
+  const requestedMatch = sessionSearch.isSearching || sessionSearch.preserveScroll ? null : currentMatch;
 
   const currentMatchUuid = currentMatch?.messageUuid ?? null;
 
   // Search matches in pages not loaded yet. The minimap draws no tick for
   // them; its not-loaded band's tooltip counts them instead.
   const notLoadedMatchCount = useMemo(() => {
-    if (!pagination.hasMore || !sessionSearch.matches?.length) return 0;
+    if (!canPage || !sessionSearch.matches?.length) return 0;
     const loadedUuids = new Set(messages.map((message) => message.uuid));
-    return sessionSearch.matches.filter((match) => !loadedUuids.has(match.messageUuid)).length;
-  }, [pagination.hasMore, sessionSearch.matches, messages]);
-  // ... (skip down to render loop)
-  // We need to apply the highlight logic in the map function
-
-  // ... inside map ...
-  // const isMessage = item.type === "message";
-  // const isMatch = isMessage && matchedUuids.has(item.message.uuid);
-  // const isTarget = isMessage && shouldHighlightTarget && targetMessageUuid === item.message.uuid;
-  // const isCurrentMatch = (isMessage && currentMatchUuid === item.message.uuid) || isTarget;
-
-
+    return sessionSearch.matches.reduce((total, match) => {
+      if (loadedUuids.has(match.messageUuid)) return total;
+      return total + (match.end === undefined ? 1 : match.matchCount);
+    }, 0);
+  }, [canPage, sessionSearch.matches, messages]);
   // Deduplicate messages for grouping
   const uniqueMessages = useMemo(() => {
     if (displayMessages.length === 0) return [];
@@ -454,7 +466,9 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
   // Reserve a top scroll-margin equal to the sticky "all messages loaded"
   // header height so the first virtualized rows aren't hidden behind it as a
   // blank gap (#371).
-  const hasMessageListHeader = displayMessages.length > 0 && !sessionSearch.query;
+  // Removing the header or inserting a message above the rows during find
+  // displaces the scroll position and can turn off live following.
+  const hasMessageListHeader = displayMessages.length > 0 && (pagination.hasMore || !newerOffset);
 
   useEffect(() => {
     if (!hasMessageListHeader) {
@@ -522,6 +536,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     // Inside a subagent session every row is `isSidechain` but rendered at full
     // height, so the height estimate must not collapse them to 0 (issue #334).
     isInSubagent: parentSessionStack.length > 0,
+    matchedUuids,
     scrollMargin: virtualScrollMargin,
     onWheelRelease: handleWheelRelease,
   });
@@ -749,29 +764,53 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     return () => clearTimeout(timer);
   }, [captureToast]);
 
+  // For short transcripts the first virtual range also contains the last
+  // row. Measure it during positioning instead of waiting for a second range.
+  const allRowsMounted = virtualRows.length === flattenedMessages.length;
+
   // Scroll navigation with virtualizer support
   const {
     showScrollToTop,
     showScrollToBottom,
     scrollToTop,
     scrollToBottom,
+    matchScrollPendingRef,
     scrollReadyForSessionId,
   } = useScrollNavigation({
     scrollContainerRef,
-    currentMatchUuid,
-    currentMatchIndex: sessionSearch.currentMatchIndex,
+    currentMatch: requestedMatch,
     messagesLength: flattenedMessages.length,
     selectedSessionId: selectedSession?.session_id,
     isLoading,
     virtualizer,
     getScrollIndex,
     scrollElementReady,
+    allRowsMounted,
     // A saved anchor, like a target, replaces the initial scroll to the bottom.
     targetMessageUuid: targetMessageUuid ?? anchorHere?.anchor?.messageUuid ?? null,
     onNearBottomChange: setActiveSessionNearBottom,
+    hasNewerMessages: newerOffset > 0,
     messageUuids,
     messageUpdateKind,
   });
+
+  // A deep window has its own bottom. Only an explicit end jump should
+  // replace it with the latest page and scroll to the final row.
+  const jumpToEndRef = useRef<string | null>(null);
+  const handleScrollToEnd = () => {
+    if (!newerOffset) {
+      scrollToBottom();
+      return;
+    }
+    jumpToEndRef.current = sessionPath;
+    void loadNewerMessages(true);
+  };
+  useLayoutEffect(() => {
+    if (!jumpToEndRef.current || pagination.isLoadingMore) return;
+    const pending = jumpToEndRef.current;
+    jumpToEndRef.current = null;
+    if (!newerOffset && pending === sessionPath) scrollToBottom();
+  }, [newerOffset, pagination.isLoadingMore, sessionPath, scrollToBottom]);
 
   // ─── Load-earlier (chat-style message pagination) ──────────────────────
   // The store holds only a window of the session; older pages are prepended
@@ -794,8 +833,9 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     explicitTarget: targetMessageUuid ?? currentMatchUuid ?? anchorHere?.anchor?.messageUuid ?? null,
     restoringRef: anchorRestoringRef,
   });
-  // uuid currently being ensured into the window (deep link / search match)
-  const ensureInFlightRef = useRef<string | null>(null);
+  // A newer match can supersede an unresolved search or tab anchor.
+  // A stale completion must not release the new request's guard.
+  const ensureInFlightRef = useRef<{ uuid: string } | null>(null);
   // The setting of the explicit target (`targetRequest`) already looked up:
   // one lookup per setting, so a target restored after A→B→A gets its own
   // even while the superseded one is still pending.
@@ -885,11 +925,15 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
 
     const NEAR_TOP_AUTOLOAD_PX = 300;
     const handleScroll = () => {
-      if (anchorRestoringRef.current) return;
-      if (viewport.scrollTop >= NEAR_TOP_AUTOLOAD_PX) return;
-      const { pagination: p } = useAppStore.getState();
-      if (!p.hasMore || p.isLoadingMore) return;
-      handleLoadEarlier();
+      if (anchorRestoringRef.current || matchScrollPendingRef.current) return;
+      const { pagination: p, targetMessageUuid: target, pendingAnchor: anchor } = useAppStore.getState();
+      if (p.isLoadingMore) return;
+      if (p.hasMore && viewport.scrollTop < NEAR_TOP_AUTOLOAD_PX) {
+        handleLoadEarlier();
+      } else if (p.newerOffset && !target && !anchor &&
+        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < NEAR_TOP_AUTOLOAD_PX) {
+        void loadNewerMessages();
+      }
     };
     viewport.addEventListener("scroll", handleScroll, { passive: true });
     nearTopCheckRef.current = handleScroll;
@@ -897,25 +941,31 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
       viewport.removeEventListener("scroll", handleScroll);
       if (nearTopCheckRef.current === handleScroll) nearTopCheckRef.current = null;
     };
-  }, [scrollElementReady, scrollReadyForSessionId, selectedSession?.session_id, getScrollElement, handleLoadEarlier]);
+  }, [scrollElementReady, scrollReadyForSessionId, selectedSession?.session_id, getScrollElement, handleLoadEarlier, loadNewerMessages, matchScrollPendingRef]);
 
-  // Search-match navigation into an unloaded region: extend the window until
-  // the match is present (scrollToHighlight re-fires via getScrollIndex once
-  // the uuid map includes it).
+  // Navigate when the user changes the match. A window change alone (e.g.
+  // jumping to the end) must not navigate back to the old match.
+  const visibleUuids = useRef(uuidToIndexMap);
+  useLayoutEffect(() => { visibleUuids.current = uuidToIndexMap; }, [uuidToIndexMap]);
   useEffect(() => {
-    if (!currentMatchUuid || uuidToIndexMap.has(currentMatchUuid)) return;
-    const p = useAppStore.getState().pagination;
-    if (!p.hasMore || ensureInFlightRef.current) return;
-    ensureInFlightRef.current = currentMatchUuid;
-    ensureMessageLoaded(currentMatchUuid)
+    if (!requestedMatch || !canPage) return;
+    const { messageUuid: uuid } = requestedMatch;
+    const { targetMessageUuid: target } = useAppStore.getState();
+    if (target || ensureInFlightRef.current?.uuid === uuid) return;
+    // Even an already loaded match must supersede a different slow lookup.
+    if (!ensureInFlightRef.current && visibleUuids.current.has(uuid)) return;
+    const request = { uuid };
+    ensureInFlightRef.current = request;
+    ensureMessageLoaded(uuid)
       .catch((error: unknown) => {
+        if (ensureInFlightRef.current !== request) return;
         console.error("Failed to load the page holding a search match:", error);
         toast.error(t("common.error.unexpected"));
       })
       .finally(() => {
-        ensureInFlightRef.current = null;
+        if (ensureInFlightRef.current === request) ensureInFlightRef.current = null;
       });
-  }, [currentMatchUuid, uuidToIndexMap, ensureMessageLoaded, t]);
+  }, [requestedMatch, sessionPath, canPage, ensureMessageLoaded, t]);
 
   // ─── Tab scroll anchor (T8, plan §4.3) ─────────────────────────────────
   // A tab switch saves the first visible message and its offset (null at
@@ -927,7 +977,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
       const viewport = getScrollElement();
       if (!viewport) return null;
       const { scrollTop, scrollHeight, clientHeight } = viewport;
-      if (scrollHeight - scrollTop - clientHeight < ANCHOR_BOTTOM_PX) return null;
+      if (!newerOffset && scrollHeight - scrollTop - clientHeight < ANCHOR_BOTTOM_PX) return null;
       const row = virtualizer
         .getVirtualItems()
         .find((r) => r.start + r.size > scrollTop && flattenedMessages[r.index]?.type === "message");
@@ -956,9 +1006,10 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
       : -1;
     if (saved && index === -1) {
       const p = useAppStore.getState().pagination;
-      if (p.hasMore) {
+      if (hasUnloadedMessages(p)) {
         if (!ensureInFlightRef.current) {
-          ensureInFlightRef.current = saved.messageUuid;
+          const request = { uuid: saved.messageUuid };
+          ensureInFlightRef.current = request;
           // A failed load drops the anchor as a missing message does (the
           // view stays at the newest messages) and always frees the guard,
           // which a search match into an older page also waits on.
@@ -972,7 +1023,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
               toast.error(t("common.error.unexpected"));
             })
             .finally(() => {
-              ensureInFlightRef.current = null;
+              if (ensureInFlightRef.current === request) ensureInFlightRef.current = null;
             });
         }
         return;
@@ -1016,7 +1067,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
         // Target may live in an unloaded older page — extend the window.
         // The effect re-runs when flattenedMessages grows and then scrolls.
         const { pagination: p, targetRequest, lookUpTargetMessage } = useAppStore.getState();
-        if (p.hasMore && targetLookupRef.current !== targetRequest) {
+        if (hasUnloadedMessages(p) && targetLookupRef.current !== targetRequest) {
           // The lookup clears the target it was started for only while that
           // is still the target (plan §4.3: document id and epoch).
           targetLookupRef.current = targetRequest;
@@ -1070,8 +1121,14 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
 
   // 키보드 단축키 핸들러
   const handleSearchKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "Enter") {
       e.preventDefault();
+      if (isSearchPending) {
+        setSearchQuery(searchQuery);
+        return;
+      }
+      if (sessionSearch.isSearching) return;
       if (e.shiftKey) {
         onPrevMatch?.();
       } else {
@@ -1080,7 +1137,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     } else if (e.key === "Escape") {
       handleClearSearch();
     }
-  }, [onNextMatch, onPrevMatch, handleClearSearch]);
+  }, [onNextMatch, onPrevMatch, handleClearSearch, isSearchPending, searchQuery, setSearchQuery, sessionSearch.isSearching]);
 
   // 로딩 중일 때 로딩 표시 (isLoadingMessages 기반 — scrollReady 의존 제거로 빈 세션 무한 스피너 방지)
   if ((isLoading || isLoadingMessages) && messages.length === 0) {
@@ -1207,7 +1264,12 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
         </div>
 
         {/* Search Input - Glass morphism */}
-        <div className="relative grow basis-60 min-w-0 group">
+        <div className={cn(
+          "@container group relative flex items-center grow basis-60 min-w-0 rounded-lg",
+          "bg-muted/50 border border-border/60",
+          "focus-within:ring-1 focus-within:ring-ring/50 focus-within:border-ring",
+          "transition-colors duration-200"
+        )}>
           <Search className={cn(
             "absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4",
             "text-muted-foreground group-focus-within:text-foreground transition-colors"
@@ -1221,18 +1283,23 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
             placeholder={t("messageViewer.searchPlaceholder")}
             aria-label={t("messageViewer.searchPlaceholder")}
             className={cn(
-              "w-full pl-9 py-2 rounded-lg text-body",
-              // Room on the right only for the clear button / spinner.
-              searchQuery ? "pr-9" : "pr-3",
-              "bg-muted/50 border border-border/60",
-              "text-foreground placeholder:text-muted-foreground",
-              "focus:outline-none focus:ring-1 focus:ring-ring/50 focus:border-ring/70",
-              "transition-all duration-200"
+              "min-w-0 flex-1 pl-9 pr-3 py-2 rounded-lg text-body bg-transparent",
+              "text-foreground placeholder:text-muted-foreground focus:outline-none"
             )}
           />
+          {noSearchResults && (
+            <span
+              role="status"
+              className="shrink-0 mr-1 whitespace-nowrap text-list text-muted-foreground"
+              title={`${t("messageViewer.noSearchResults")} · ${t("messageViewer.tryDifferentKeyword")}`}
+            >
+              <span className="@max-md:sr-only">{t("messageViewer.noSearchResults")}</span>
+              <span aria-hidden="true" className="@md:hidden">{t("globalSearch.results", { count: 0 })}</span>
+            </span>
+          )}
           {searchQuery && (
             isSearchPending ? (
-              <div className="absolute right-3 top-1/2 transform -translate-y-1/2">
+              <div className="shrink-0 mr-3">
                 <LoadingSpinner size="xs" variant="muted" />
               </div>
             ) : (
@@ -1241,8 +1308,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
                 onClick={handleClearSearch}
                 aria-label={t("messageViewer.clearSearch")}
                 className={cn(
-                  "absolute right-2.5 top-1/2 transform -translate-y-1/2",
-                  "p-1 rounded-md text-muted-foreground",
+                  "shrink-0 mr-2 p-1 rounded-md text-muted-foreground",
                   "hover:bg-muted hover:text-foreground",
                   "transition-all duration-150"
                 )}
@@ -1254,10 +1320,10 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
         </div>
 
         {/* Match Navigation - Enhanced touch targets */}
-        {sessionSearch.query && sessionSearch.matches && sessionSearch.matches.length > 0 && (
+        {!isSearchPending && !sessionSearch.isSearching && sessionSearch.query && sessionSearch.matches && sessionSearch.matches.length > 0 && (
           <div className="shrink-0 flex items-center gap-1.5">
             <span className="whitespace-nowrap text-list font-mono tabular-nums text-foreground bg-muted px-2 py-1 rounded-md border border-border/60">
-              {sessionSearch.currentMatchIndex + 1}/{sessionSearch.matches.length}
+              {sessionSearch.currentMatchIndex + 1}/{totalMatches}
             </span>
             <div className="flex items-center gap-0.5 bg-muted/60 rounded-lg p-0.5 border border-border/60">
               <button
@@ -1489,19 +1555,6 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
             </div>
           </div>
         )}
-        {/* 검색 결과 없음 */}
-        {sessionSearch.query && (!sessionSearch.matches || sessionSearch.matches.length === 0) && !sessionSearch.isSearching && (
-          <div className="max-w-4xl mx-auto flex flex-col items-center justify-center py-12 text-muted-foreground">
-            <Icon icon={Search} size={24} className="mb-4 text-muted-foreground/50" />
-            <p className="text-title font-medium mb-2 text-foreground">
-              {t("messageViewer.noSearchResults")}
-            </p>
-            <p className="text-body">
-              {t("messageViewer.tryDifferentKeyword")}
-            </p>
-          </div>
-        )}
-
         {/* 메시지 목록 헤더 — 이전 페이지 로드 버튼 또는 완료 안내 */}
         {hasMessageListHeader && (
           <div
@@ -1513,11 +1566,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
                 type="button"
                 onClick={handleLoadEarlier}
                 disabled={pagination.isLoadingMore}
-                className={cn(
-                  "inline-flex items-center gap-2 px-3 py-1.5 text-body rounded-md",
-                  "text-muted-foreground bg-muted/50 hover:bg-muted transition-colors",
-                  "disabled:opacity-60 disabled:cursor-default",
-                )}
+                className={PAGE_BUTTON_CLASS}
                 aria-label={t("messageViewer.loadMoreMessages", {
                   count: Math.min(
                     pagination.pageSize || messages.length,
@@ -1564,12 +1613,12 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
               height: totalSize,
               width: "100%",
               position: "relative",
-              // 스크롤 준비 완료 전까지 투명하게 처리하여 점프 현상 방지
+              // Keep the list hidden until it is positioned. Fading this entire
+              // spacer grows WKWebView memory when a search replaces the page.
               opacity: scrollReadyForSessionId === selectedSession?.session_id ? 1 : 0,
-              transition: "opacity 50ms ease-in",
             }}
           >
-            {virtualRows.map((virtualRow) => {
+            {(allRowsMounted || scrollReadyForSessionId === selectedSession?.session_id) && virtualRows.map((virtualRow) => {
               const item = flattenedMessages[virtualRow.index];
               if (!item) return null;
 
@@ -1582,6 +1631,18 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
 
               const messageMatchIndex = (isMessage && currentMatchUuid === item.message.uuid) ? currentMatch?.matchIndex : undefined;
 
+              // A query switches content from Markdown/previews to expanded
+              // highlighted text. Keep the layout of unrelated rows intact.
+              // Output may be displayed under a command's UUID or retained
+              // in structured tool results outside the searchable text.
+              const hasExtraOutput = sessionSearch.query && isMessage && (
+                ("toolUseResult" in item.message && item.message.toolUseResult != null) ||
+                (typeof item.message.content === "string" &&
+                  item.message.content.includes("<local-command-stdout>"))
+              );
+              const rowQuery = isMatch || isCurrentMatch || hasExtraOutput
+                ? sessionSearch.query
+                : undefined;
               const itemIsSelected = isMessage && selectedSet.has(item.message.uuid);
 
               return (
@@ -1593,7 +1654,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
                   translateOffset={rowTranslateOffset}
                   isMatch={isMatch}
                   isCurrentMatch={isCurrentMatch}
-                  searchQuery={sessionSearch.query}
+                  searchQuery={rowQuery}
                   filterType={sessionSearch.filterType}
                   currentMatchIndex={messageMatchIndex}
                   isCaptureMode={isCaptureMode}
@@ -1611,6 +1672,23 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
           </div>
         )}
 
+        {newerOffset > 0 && (
+          <div className="mx-auto flex max-w-4xl justify-center py-4">
+            <button
+              type="button"
+              onClick={() => void loadNewerMessages()}
+              disabled={pagination.isLoadingMore}
+              className={PAGE_BUTTON_CLASS}
+            >
+              {pagination.isLoadingMore && <LoadingSpinner size="sm" variant="muted" />}
+              {t("messageViewer.loadNewerMessages", {
+                count: Math.min(pagination.pageSize, newerOffset),
+                current: loadedMessageCount,
+                total: pagination.totalCount,
+              })}
+            </button>
+          </div>
+        )}
         </OverlayScrollbarsComponent>
 
         {/* Floating scroll buttons — bottom-right of message area, kept left
@@ -1637,10 +1715,11 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
             </button>
           )}
           {/* Scroll to bottom */}
-          {showScrollToBottom && (
+          {(showScrollToBottom || newerOffset > 0) && (
             <button
               type="button"
-              onClick={scrollToBottom}
+              onClick={handleScrollToEnd}
+              disabled={newerOffset > 0 && pagination.isLoadingMore}
               className={cn(
                 "p-3 rounded-full shadow-lg transition-all duration-300",
                 "bg-accent/60 hover:bg-accent text-accent-foreground",

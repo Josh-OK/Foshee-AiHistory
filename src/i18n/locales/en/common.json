@@ -69,6 +69,8 @@
   "common.modelLifecycle.retiringShort": "retiring",
   "common.modelLifecycle.retiredHint": "The provider shut this model down on {{date}}. New requests to it fail.",
   "common.modelLifecycle.retiringHint": "The provider will shut this model down on {{date}}.",
+  "common.modelLifecycle.retiredRoutedHint": "Since {{date}} the provider sends requests for this model to {{model}}; they still work.",
+  "common.modelLifecycle.retiringRoutedHint": "From {{date}} the provider will send requests for this model to {{model}}; they will still work.",
   "common.modelLifecycle.replacement": "Recommended replacement: {{model}}",
   "common.noDataAvailable": "No data available",
   "common.ok": "OK",

@@ -203,6 +203,8 @@
   "settingsManager.general.modelLanguage": "模型和语言",
   "settingsManager.general.modelRetired": "{{model}} 已于 {{date}} 被提供商停用，请求将失败。",
   "settingsManager.general.modelRetiring": "{{model}} 将于 {{date}} 被提供商停用。",
+  "settingsManager.general.modelRetiredRouted": "{{model}} 已于 {{date}} 被提供商停用，其请求现转发至 {{replacement}}，仍可正常处理。",
+  "settingsManager.general.modelRetiringRouted": "{{model}} 将于 {{date}} 被提供商停用，届时其请求将转发至 {{replacement}}，仍可正常处理。",
   "settingsManager.general.modelSwitch": "切换到 {{model}}",
   "settingsManager.general.modelReplacement": "推荐替代模型：{{model}}",
   "settingsManager.general.outputStyle": "输出风格",

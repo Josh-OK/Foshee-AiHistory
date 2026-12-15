@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.6] - 2026-12-15
+
+### Changed
+- **Long conversations open on the newest messages.** The viewer loads 200 messages at a time and jumps to the window around a search result. It keeps your place when new messages arrive while you read older ones.
+- **Codex analytics reads less history.** Global statistics reuse session data across projects and avoid decoding message bodies that the totals do not need ([#906](https://github.com/jhlee0409/omnilogue/issues/906)).
+- **Desktop refresh handles replaced files and SQLite updates.** The sidebar can wait briefly for a write to finish. Pausing refresh cancels pending reads, and resuming it catches up with changes.
+
+### Fixed
+- Search highlights stay in view when long text wraps. Amazon Q and Kiro replies without timestamps keep their place next to the corresponding question.
+- Trae history stored as SQLite blobs now opens. Antigravity CLI usage appears in project statistics, and Z Code totals avoid counting cached and reasoning tokens twice.
+- Model retirement notices distinguish requests that are routed to a replacement from requests that fail.
+
+### Breaking
+- No breaking changes.
+
 ## [2.2.5] - 2026-12-02
 
 ### Fixed

@@ -82,6 +82,19 @@ describe("model-pricing.json", () => {
     }
   });
 
+  it("every routedTo belongs to a retirement and points at a priced, non-retired model", () => {
+    let routed = 0;
+    for (const [key, entry] of Object.entries(pricingTable.models)) {
+      if (!("routedTo" in entry)) continue;
+      routed += 1;
+      expect("deprecatedAt" in entry, `${key}.routedTo without deprecatedAt`).toBe(true);
+      const target = pricingTable.models[entry.routedTo as keyof typeof pricingTable.models];
+      expect(target, `${key}.routedTo → ${entry.routedTo}`).toBeDefined();
+      expect("deprecatedAt" in target, `${key} is routed to a retired model`).toBe(false);
+    }
+    expect(routed, "the table has rerouted retirements").toBeGreaterThan(0);
+  });
+
   it("keeps aliases in sync with the model they point at", () => {
     const { models } = pricingTable;
     const rates = (entry: ModelPricing & { earlierRates?: unknown }) =>

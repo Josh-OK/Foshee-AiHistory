@@ -47,6 +47,16 @@ function isShown(branches: ConversationBranches, shown: number[], uuid: string):
   return true;
 }
 
+/** Exclude alternative paths before assigning indices to backend search hits. */
+export function hiddenBranchUuids(
+  branches: ConversationBranches | null,
+  selections: BranchSelections,
+): string[] | undefined {
+  if (!branches || branches.points.length === 0) return undefined;
+  const shown = shownOptions(branches, selections);
+  return Object.keys(branches.membership).filter((uuid) => !isShown(branches, shown, uuid));
+}
+
 /**
  * The messages on the shown path, in their order. The same array when nothing
  * is hidden, so a session without forks keeps its identity downstream.

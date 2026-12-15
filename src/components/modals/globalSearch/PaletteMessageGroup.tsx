@@ -12,14 +12,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Command as CommandPrimitive } from "cmdk";
 import { useTranslation } from "react-i18next";
 import { Bot, LoaderCircle, MessageSquare, User } from "lucide-react";
-import { api } from "@/services/api";
+import { paletteSessions } from "@/lib/paletteSessions";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/store/useAppStore";
-import type { ClaudeMessage, ClaudeProject, ClaudeSession, ContentItem } from "@/types";
+import type { ClaudeMessage, ClaudeProject, ContentItem } from "@/types";
 import { getProviderLabel } from "@/utils/providers";
 import { getProjectDisplayName } from "@/utils/pathUtils";
-import { collisionHints, projectForSearchResult, projectIdentityKey } from "@/utils/projectIdentity";
+import { collisionHints, projectForSearchResult } from "@/utils/projectIdentity";
 import { MESSAGE_PREVIEW_LIMIT, MORE_MESSAGES_VALUE, RETRY_MESSAGES_VALUE } from "@/commands/paletteSources";
 import { messageItemValue } from "./paletteMessageValues";
 import { FailedLoad, PALETTE_GROUP_CLASS, ProviderBadge, ShowMoreItem } from "./PalettePlaceGroups";
@@ -27,11 +27,6 @@ import type { MessageSearchView } from "./usePaletteMessageSearch";
 import { useFormat } from "@/lib/format/useFormat";
 import { Num } from "@/lib/format/Num";
 
-// Conversation titles per project, shared across palette opens. Keyed by
-// path + last_modified so a rescan that touched the project refetches.
-const sessionTitleCache = new Map<string, Record<string, string>>();
-const titleCacheKey = (project: ClaudeProject) => JSON.stringify([projectIdentityKey(project), project.last_modified]);
-const sessionTitleKey = (project: ClaudeProject, sessionId: string) => JSON.stringify([projectIdentityKey(project), sessionId]);
 const TITLE_FETCH_CONCURRENCY = 3;
 
 /**
@@ -122,7 +117,7 @@ export function PaletteMessageGroup({
 }: PaletteMessageGroupProps) {
   const { t } = useTranslation();
   const fmt = useFormat();
-  const { projects, getSessionDisplayName } = useAppStore();
+  const { projects, getSessionDisplayName, excludeSidechain } = useAppStore();
   const providerName = useCallback(
     (provider: string) => getProviderLabel((key, fallback) => t(key, fallback), provider),
     [t],
@@ -166,72 +161,51 @@ export function PaletteMessageGroup({
     return out;
   }, [projects, results, expanded, t, providerName]);
 
-  // Conversation titles of the listed projects, fetched at most once per
-  // project version, a few at a time; abandoned when the rows change.
-  const [sessionTitles, setSessionTitles] = useState<Record<string, string>>({});
-  // Adds titles; keeps the same object when nothing is new, so a re-run
-  // of the sweep over cached titles does not render again.
-  const mergeTitles = useCallback((titles: Record<string, string>) => {
-    setSessionTitles((prev) =>
-      Object.entries(titles).some(([id, title]) => prev[id] !== title) ? { ...prev, ...titles } : prev,
-    );
-  }, []);
+  // Keep only titles for the current answer. A click can reuse a preview
+  // even if it is still waiting for the same project to finish loading.
+  const [titles, setTitles] = useState<{
+    groups: typeof groups;
+    excludeSidechain: boolean;
+    byResult: Map<ClaudeMessage, string>;
+  }>();
   useEffect(() => {
     let current = true;
-    const { excludeSidechain } = useAppStore.getState();
-    const pending: ClaudeProject[] = [];
-    const cached: Record<string, string> = {};
-    for (const group of groups.values()) {
-      const project = group.project;
-      if (!project) continue;
-      const hit = sessionTitleCache.get(titleCacheKey(project));
-      if (hit) Object.assign(cached, hit);
-      else if (!pending.some((p) => projectIdentityKey(p) === projectIdentityKey(project))) pending.push(project);
-    }
-    mergeTitles(cached);
-    if (pending.length === 0) return;
-
-    const loadOne = async (project: ClaudeProject) => {
-      const provider = project.provider ?? "claude";
-      const sessions = await api<ClaudeSession[]>(
-        provider !== "claude" ? "load_provider_sessions" : "load_project_sessions",
-        provider !== "claude"
-          ? { provider, projectPath: project.path, excludeSidechain }
-          : { projectPath: project.path, excludeSidechain },
-      );
-      const titles: Record<string, string> = {};
-      for (const s of sessions) {
-        const title = s.summary?.trim();
-        if (!title) continue;
-        titles[sessionTitleKey(project, s.session_id)] = title;
-        if (s.actual_session_id) titles[sessionTitleKey(project, s.actual_session_id)] = title;
+    const pending = [...groups.values()].filter((group) => group.project);
+    const byResult = new Map<ClaudeMessage, string>();
+    const loadOne = async ({ project, items }: ResultGroup) => {
+      if (!project) return;
+      const hits = items.map(({ result }) => result)
+        .filter(({ sessionId }) => sessionId && sessionId !== "unknown-session");
+      const sessions = await paletteSessions(project, excludeSidechain, hits);
+      for (const { result } of items) {
+        const title = sessions.get(result.sessionId)?.summary?.trim();
+        if (title) byResult.set(result, title);
       }
-      sessionTitleCache.set(titleCacheKey(project), titles);
-      return titles;
     };
-
     void (async () => {
-      for (let i = 0; i < pending.length; i += TITLE_FETCH_CONCURRENCY) {
-        if (!current) return;
+      for (let i = 0; current && i < pending.length; i += TITLE_FETCH_CONCURRENCY) {
         const batch = pending.slice(i, i + TITLE_FETCH_CONCURRENCY);
+        const size = byResult.size;
         const settled = await Promise.allSettled(batch.map(loadOne));
         if (!current) return;
-        const merged: Record<string, string> = {};
         settled.forEach((outcome, idx) => {
-          if (outcome.status === "fulfilled") Object.assign(merged, outcome.value);
-          else console.error(`Failed to load session titles for ${batch[idx]!.name}:`, outcome.reason);
+          if (outcome.status === "rejected") {
+            console.error(`Failed to load session titles for ${batch[idx]!.label}:`, outcome.reason);
+          }
         });
-        mergeTitles(merged);
+        if (byResult.size > size) setTitles({ groups, excludeSidechain, byResult: new Map(byResult) });
       }
     })();
     return () => {
       current = false;
     };
-  }, [groups, mergeTitles]);
+  }, [groups, excludeSidechain]);
 
-  const sessionName = (result: ClaudeMessage, project?: ClaudeProject): string | undefined => {
+  const sessionName = (result: ClaudeMessage): string | undefined => {
     if (!result.sessionId || result.sessionId === "unknown-session") return undefined;
-    const name = getSessionDisplayName(result.sessionId) ?? (project ? sessionTitles[sessionTitleKey(project, result.sessionId)] : undefined);
+    const known = titles?.groups === groups && titles.excludeSidechain === excludeSidechain
+      ? titles.byResult.get(result) : undefined;
+    const name = getSessionDisplayName(result.sessionId) ?? known;
     if (name) return name;
     // No custom/known name: a short, stable handle, so results from
     // different conversations are still distinguishable (#420).
@@ -332,7 +306,7 @@ export function PaletteMessageGroup({
             </span>
           </div>
           {group.items.map(({ result, index }) => {
-            const name = sessionName(result, group.project);
+            const name = sessionName(result);
             return (
               <CommandPrimitive.Item
                 key={`${index}:${result.uuid}`}

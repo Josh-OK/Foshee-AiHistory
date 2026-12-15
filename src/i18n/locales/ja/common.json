@@ -69,6 +69,8 @@
   "common.modelLifecycle.retiringShort": "終了予定",
   "common.modelLifecycle.retiredHint": "プロバイダーは {{date}} にこのモデルの提供を終了しました。新しいリクエストは失敗します。",
   "common.modelLifecycle.retiringHint": "プロバイダーは {{date}} にこのモデルの提供を終了する予定です。",
+  "common.modelLifecycle.retiredRoutedHint": "プロバイダーは {{date}} からこのモデルへのリクエストを {{model}} に転送しています。リクエストは引き続き処理されます。",
+  "common.modelLifecycle.retiringRoutedHint": "プロバイダーは {{date}} からこのモデルへのリクエストを {{model}} に転送する予定です。リクエストは引き続き処理されます。",
   "common.modelLifecycle.replacement": "推奨代替モデル: {{model}}",
   "common.noDataAvailable": "データがありません",
   "common.ok": "OK",

@@ -1,4 +1,6 @@
-use crate::commands::stats::session_files;
+pub(crate) mod recent;
+
+use crate::commands::stats::session_files::{self, FileVersion};
 use crate::providers;
 use crate::utils::{is_safe_storage_id, strip_windows_extended_prefix};
 use lru::LruCache;
@@ -9,7 +11,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +20,10 @@ pub struct FileWatchEvent {
     pub project_path: String,
     pub session_path: String,
     pub event_type: String,
+    /// Time since the observed journal write. A scheduling hint only:
+    /// never use the clock to suppress a change or validate a cache entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_age_ms: Option<u32>,
 }
 
 /// LRU cache for `OpenCode` session-to-project mappings, capped at 10,000 entries.
@@ -40,13 +46,9 @@ fn create_opencode_cache() -> Mutex<OpenCodeSessionCache> {
     Mutex::new(LruCache::new(capacity))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileSignature {
-    len: u64,
-    modified_unix_nanos: u64,
-}
-
-static WATCHED_FILE_SIGNATURES: OnceLock<Mutex<HashMap<PathBuf, FileSignature>>> = OnceLock::new();
+// Include file identity so replacing a log while preserving size and
+// modification time still wakes the selected project and transcript.
+static WATCHED_FILE_SIGNATURES: OnceLock<Mutex<HashMap<PathBuf, FileVersion>>> = OnceLock::new();
 
 /// The desktop app's one file watcher, shared by every window: each window's
 /// `useFileWatcher` listens for the `session-file-changed` events it emits.
@@ -57,11 +59,27 @@ static WATCHED_FILE_SIGNATURES: OnceLock<Mutex<HashMap<PathBuf, FileSignature>>>
 /// runs no watcher. The `WebUI` server runs its own watcher
 /// (`start_server_file_watcher` in `lib.rs`).
 #[derive(Default)]
-pub struct WatcherState(Mutex<Option<ActiveWatcher>>);
+pub struct WatcherState {
+    running: Mutex<DesktopWatch>,
+    pub(crate) selected: recent::Selections,
+}
+
+#[derive(Default)]
+struct DesktopWatch {
+    native: Option<ActiveWatcher>,
+    recent: Option<recent::Listener>,
+}
+
+/// A native change carries a path. A versioned source (e.g. a shared
+/// SQLite database) can only identify which open session needs a refresh.
+enum Change<'a> {
+    File(&'a DebouncedEvent),
+    Opened(&'a str),
+}
 
 /// A running watcher and the roots it was registered on.
-struct ActiveWatcher {
-    roots: Vec<PathBuf>,
+pub(crate) struct ActiveWatcher {
+    pub(crate) roots: Vec<PathBuf>,
     /// Kept alive for the watcher to run; dropping it stops the watcher.
     _debouncer: Debouncer<RecommendedWatcher>,
 }
@@ -73,7 +91,8 @@ pub enum WatcherSync {
     Started(usize),
     /// The watcher already ran on the same roots and was kept.
     Running,
-    /// No root could be watched; no watcher runs.
+    /// No native root could be watched. An opened database
+    /// session can still be monitored without any recursive watcher.
     Disabled,
     /// Live refresh is turned off; no watcher runs.
     Off,
@@ -91,55 +110,110 @@ impl WatcherState {
         on_event: F,
     ) -> WatcherSync
     where
-        F: Fn(&DebouncedEvent) + Send + 'static,
+        F: Fn(Change<'_>) + Send + Sync + 'static,
     {
         let mut slot = self
-            .0
+            .running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(roots) = collect_roots() else {
-            *slot = None;
+            Self::stop_active(&mut slot);
             return WatcherSync::Off;
         };
-        if slot.as_ref().is_some_and(|active| active.roots == roots) {
+        if slot
+            .native
+            .as_ref()
+            .is_some_and(|active| active.roots == roots)
+        {
             return WatcherSync::Running;
         }
+        if roots.is_empty() && slot.recent.as_ref().is_some_and(|view| view.no_roots) {
+            // Preserve the displayed DB version across an idempotent sync.
+            // There is still no native directory to report to the caller.
+            return WatcherSync::Disabled;
+        }
         // Stop the old watcher before registering the new one.
-        *slot = None;
-        match watch_roots(roots, on_event) {
-            Some((debouncer, roots)) => {
-                let watched = roots.len();
-                *slot = Some(ActiveWatcher {
-                    roots,
-                    _debouncer: debouncer,
-                });
+        Self::stop_active(&mut slot);
+        let on_event = std::sync::Arc::new(on_event);
+        {
+            // Accept opened sessions before the OS stream starts. An install
+            // with only a database provider may have no directory to watch.
+            let file = on_event.clone();
+            let opened = on_event.clone();
+            slot.recent = recent::listen(
+                &roots,
+                move |event| file(Change::File(event)),
+                Some(move |session: &str| opened(Change::Opened(session))),
+                self.selected.clone(),
+            );
+        }
+        match watch_roots(roots, move |event| on_event(Change::File(event))) {
+            Some(active) => {
+                let watched = active.roots.len();
+                slot.native = Some(active);
                 WatcherSync::Started(watched)
             }
             None => WatcherSync::Disabled,
         }
     }
 
+    /// Only for the final Tauri Exit event, immediately before process exit.
+    /// Registration holds this lock across directory walks and OS calls. If
+    /// still in flight, let the OS reclaim it instead of blocking the UI thread.
+    pub(crate) fn stop_on_exit(&self) {
+        if let Ok(mut slot) = self.running.try_lock() {
+            *slot = DesktopWatch::default();
+        }
+    }
+
     /// Stop the watcher; `false` when none was running.
     pub(crate) fn stop(&self) -> bool {
-        self.0
+        let mut slot = self
+            .running
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .is_some()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::stop_active(&mut slot)
     }
+
+    fn stop_active(slot: &mut DesktopWatch) -> bool {
+        slot.recent.take();
+        if slot.native.take().is_none() {
+            return false;
+        }
+        // The next watcher must establish a fresh baseline. Also release
+        // paths from removed roots when live refresh is turned off.
+        if let Ok(mut signatures) = watched_file_signatures().lock() {
+            *signatures = HashMap::new();
+        }
+        true
+    }
+}
+
+/// Each separate watch on macOS would stop and restart the `FSEvents` stream.
+/// Add every available root first, then start the stream just once.
+fn register_watch_roots(
+    mut batch: Box<dyn notify::PathsMut + '_>,
+    mut roots: Vec<PathBuf>,
+) -> notify::Result<Vec<PathBuf>> {
+    roots.retain(|root| match batch.add(root, RecursiveMode::Recursive) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("Failed to watch {}: {error}", root.display());
+            false
+        }
+    });
+    batch.commit()?;
+    Ok(roots)
 }
 
 /// Create a debounced watcher on every root that can be registered, with
 /// the roots registered successfully; `None` when there is none.
-fn watch_roots<F>(
-    roots: Vec<PathBuf>,
-    on_event: F,
-) -> Option<(Debouncer<RecommendedWatcher>, Vec<PathBuf>)>
+pub(crate) fn watch_roots<F>(roots: Vec<PathBuf>, on_event: F) -> Option<ActiveWatcher>
 where
-    F: Fn(&DebouncedEvent) + Send + 'static,
+    F: Fn(&DebouncedEvent) + Send + Sync + 'static,
 {
     if roots.is_empty() {
-        log::warn!("No history directory found; real-time file watcher disabled");
+        log::warn!("No history directory found for native file notifications");
         return None;
     }
     let mut debouncer = new_debouncer(
@@ -152,25 +226,21 @@ where
     .map_err(|error| log::error!("Failed to create file watcher: {error}"))
     .ok()?;
 
-    let mut watched = roots;
-    watched.retain(
-        |root| match debouncer.watcher().watch(root, RecursiveMode::Recursive) {
-            Ok(()) => {
-                prime_watch_signatures(root);
-                log::info!("File watcher active: {}", root.display());
-                true
-            }
-            Err(error) => {
-                log::warn!("Failed to watch {}: {error}", root.display());
-                false
-            }
-        },
-    );
+    let watched = register_watch_roots(debouncer.watcher().paths_mut(), roots)
+        .map_err(|error| log::error!("Failed to start file watcher: {error}"))
+        .ok()?;
     if watched.is_empty() {
-        log::warn!("Real-time updates disabled (no watch path could be registered)");
+        log::warn!("No native watch path could be registered");
         return None;
     }
-    Some((debouncer, watched))
+    for root in &watched {
+        prime_watch_signatures(root);
+        log::info!("File watcher active: {}", root.display());
+    }
+    Some(ActiveWatcher {
+        _debouncer: debouncer,
+        roots: watched,
+    })
 }
 
 /// Start the desktop watcher over `collect_watch_paths`, or bring it up to
@@ -225,6 +295,31 @@ pub async fn stop_file_watcher(app_handle: AppHandle) -> Result<(), String> {
 /// A provider's `get_base_path`, used to build the watch-path tables below.
 type BasePathFn = fn() -> Option<String>;
 
+fn local_watch_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && !(cfg!(windows) && is_network_path(&path.to_string_lossy()))
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Only register existing chat directories. Gemini's tmp tree can also
+/// contain unrelated caches, and project and chat symlinks are not stores.
+fn gemini_watch_roots(base: &Path) -> Vec<PathBuf> {
+    let tmp = base.join("tmp");
+    if !local_watch_dir(&tmp) {
+        return Vec::new();
+    }
+    let mut roots: Vec<_> = std::fs::read_dir(tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("chats"))
+        .filter(|dir| local_watch_dir(dir))
+        .collect();
+    roots.sort_unstable();
+    roots
+}
+
 /// The Claude roots under `home`: `~/.claude/projects` and the `projects/` of
 /// each valid custom Claude directory in `user-data.json`.
 fn claude_watch_roots(home: &Path) -> Vec<PathBuf> {
@@ -251,6 +346,15 @@ pub(crate) fn collect_watch_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = crate::utils::home_dir()
         .map(|home| claude_watch_roots(&home))
         .unwrap_or_default();
+
+    if let Some(base) = providers::gemini::get_base_path() {
+        paths.extend(gemini_watch_roots(Path::new(&base)));
+    }
+    paths.extend(
+        providers::qoder::store_dirs()
+            .into_iter()
+            .filter(|root| local_watch_dir(root)),
+    );
 
     // Kimi Code (the `~/.kimi-code` rewrite) sessions. Symlinked sessions
     // roots are not registered — `is_dir()` follows symlinks, and watching
@@ -307,20 +411,15 @@ pub(crate) fn collect_watch_paths() -> Vec<PathBuf> {
 
     // Providers whose base path is itself the directory to watch. For Pi and
     // oh-my-pi, get_base_path() is already the sessions root.
-    let flat_bases: [BasePathFn; 13] = [
+    // Only include stores with file-to-session routing below. In particular
+    // OpenHands stores one file per event, none of which produced a native
+    // notification. Its open session is tracked by its events directory.
+    let flat_bases: [BasePathFn; 5] = [
         providers::pi::get_base_path,
         providers::ompi::get_base_path,
         providers::codebuddy::get_base_path,
         providers::cursor_agent::get_base_path,
-        providers::continue_dev::get_base_path,
-        providers::pearai::get_base_path,
-        providers::goose::get_base_path,
-        providers::llm::get_base_path,
-        providers::amazon_q::get_base_path,
         providers::qwen::get_base_path,
-        providers::zcode::get_base_path,
-        providers::zed::get_base_path,
-        providers::openhands::get_base_path,
     ];
     paths.extend(
         flat_bases
@@ -405,7 +504,7 @@ fn is_network_path(path: &str) -> bool {
 
 /// Convert a debounced filesystem event into a [`FileWatchEvent`] if applicable.
 ///
-/// Returns `None` for non-`.jsonl` files or if project/session paths cannot be
+/// Returns `None` for unrelated files or if project/session paths cannot be
 /// extracted.  This is the shared core used by both the Tauri desktop watcher
 /// and the `WebUI` SSE server watcher.
 pub fn to_file_watch_event(event: &DebouncedEvent) -> Option<FileWatchEvent> {
@@ -424,9 +523,22 @@ pub fn to_file_watch_event(event: &DebouncedEvent) -> Option<FileWatchEvent> {
     let project_path = strip_extended_prefix_str(project_path);
     let session_path = strip_extended_prefix_str(session_path);
 
-    if !record_content_signature_change(path) {
+    let version = FileVersion::at(path);
+    if !record_version_change(path, version) {
         return None;
     }
+
+    // Probe only changed rollouts. Doing this in extract_provider_paths would
+    // read every session while priming the watcher at startup. A deleted file
+    // no longer carries a cwd, so refresh the selected Codex project only.
+    let project_path = if project_path == "codex://watch" {
+        providers::codex::session_project(&session_path)
+            .map(|(_, project)| project)
+            .or_else(|| providers::openinterpreter::watch_project(path))
+            .unwrap_or_else(|| "codex://*".to_string())
+    } else {
+        project_path
+    };
 
     // Note: `notify_debouncer_mini` only provides `Any` / `AnyContinuous` kinds,
     // so content-change filtering is handled with the file signature cache above.
@@ -438,6 +550,10 @@ pub fn to_file_watch_event(event: &DebouncedEvent) -> Option<FileWatchEvent> {
         project_path,
         session_path,
         event_type: event_type.to_string(),
+        journal_age_ms: version
+            .filter(|v| v.len > 0 && is_database_journal(path))
+            .and_then(|v| v.modified.elapsed().ok())
+            .and_then(|age| u32::try_from(age.as_millis()).ok()),
     })
 }
 
@@ -454,37 +570,79 @@ fn strip_extended_prefix_str(path: String) -> String {
 /// access event; without a content signature check, `WebUI` reloads the selected
 /// session, which reads the file again and creates a refresh loop.
 pub fn prime_watch_signatures(root: &Path) {
-    let Some(mut signatures) = watched_file_signatures().lock().ok() else {
+    if let Some(inputs) = providers::trae::watch_inputs(root) {
+        for path in inputs {
+            prime_file_signature(&path);
+        }
         return;
-    };
-
+    }
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
     {
-        let path = entry.path();
-        if classify_antigravity_path(path).is_none() && extract_provider_paths(path).is_none() {
+        if !entry.file_type().is_file() {
             continue;
         }
-        if let Some(signature) = file_signature(path) {
-            signatures.insert(file_signature_key(path), signature);
+        let path = entry.path();
+        // Priming only needs to know whether this is a log. Avoid resolving
+        // every installed provider's roots for each Claude or Codex session.
+        let project_log = path.extension().is_some_and(|ext| ext == "jsonl")
+            && path
+                .ancestors()
+                .skip(2)
+                .any(|dir| dir.ends_with("projects"));
+        if !project_log
+            && !providers::codex::is_rollout_jsonl(path)
+            && classify_antigravity_path(path).is_none()
+            && extract_provider_paths(path).is_none()
+        {
+            continue;
+        }
+        prime_file_signature(path);
+    }
+}
+
+fn prime_file_signature(path: &Path) {
+    if let Some(signature) = FileVersion::at(path) {
+        let key = file_signature_key(path);
+        // Do not block event delivery on directory I/O or overwrite
+        // a version already recorded by a reader or a live event.
+        if let Ok(mut signatures) = watched_file_signatures().lock() {
+            signatures.entry(key).or_insert(signature);
         }
     }
 }
 
-fn watched_file_signatures() -> &'static Mutex<HashMap<PathBuf, FileSignature>> {
+fn watched_file_signatures() -> &'static Mutex<HashMap<PathBuf, FileVersion>> {
     WATCHED_FILE_SIGNATURES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn is_database_journal(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("db-wal" | "vscdb-wal" | "vscdb-journal")
+    )
+}
+
+#[cfg(test)]
 fn record_content_signature_change(path: &Path) -> bool {
-    let signature = file_signature(path);
+    record_version_change(path, FileVersion::at(path))
+}
+
+fn record_version_change(path: &Path, signature: Option<FileVersion>) -> bool {
+    let sidecar = is_database_journal(path);
+    // Do not mistake a sharing violation or an unavailable file identity for
+    // a deleted sidecar. A later event can still establish the new version.
+    if sidecar && signature.is_none() && !matches!(path.try_exists(), Ok(false)) {
+        return true;
+    }
     let signature_key = file_signature_key(path);
     let Ok(mut signatures) = watched_file_signatures().lock() else {
         return true;
     };
 
-    if let Some(current) = signature {
+    if let Some(current) = signature.filter(|version| !sidecar || version.len != 0) {
         match signatures.get(&signature_key) {
             Some(previous) if *previous == current => false,
             _ => {
@@ -493,32 +651,21 @@ fn record_content_signature_change(path: &Path) -> bool {
             }
         }
     } else {
-        signatures.remove(&signature_key);
-        true
+        // Readers can create an empty WAL or unlink a temporary journal
+        // before a debounced event arrives. Losing previously observed data
+        // still matters. A checkpoint changes the main DB's own signature.
+        let previous = signatures.remove(&signature_key);
+        !sidecar || previous.is_some_and(|version| version.len != 0)
     }
 }
 
 fn file_signature_key(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn file_signature(path: &Path) -> Option<FileSignature> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-
-    let modified = metadata.modified().ok()?;
-    let modified_duration = modified.duration_since(UNIX_EPOCH).ok()?;
-    let modified_unix_nanos = modified_duration
-        .as_secs()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from(modified_duration.subsec_nanos()));
-
-    Some(FileSignature {
-        len: metadata.len(),
-        modified_unix_nanos,
-    })
+    // Keep the same key after unlink, including through an aliased parent
+    // (e.g. macOS /var) and under Windows verbatim paths.
+    path.canonicalize()
+        .ok()
+        .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Extract provider-specific project/session identifiers from changed file path.
@@ -527,6 +674,9 @@ fn extract_provider_paths(path: &Path) -> Option<(String, String)> {
     // recognised by location rather than by extension alone.
     if let Some(change) = classify_antigravity_path(path) {
         return Some(resolve_antigravity_change(change));
+    }
+    if let Some(paths) = providers::gemini::watch_event(path) {
+        return Some(paths);
     }
     // Trae / Trae CN workspace databases (`state.vscdb` and its journal).
     if let Some(paths) = providers::trae::watch_event(path) {
@@ -540,6 +690,9 @@ fn extract_provider_paths(path: &Path) -> Option<(String, String)> {
     match ext {
         // Claude + Codex rollout logs
         "jsonl" => {
+            if let Some(paths) = extract_copilot_paths(path) {
+                return Some(paths);
+            }
             if let Some(paths) = extract_vibe_paths(path) {
                 return Some(paths);
             }
@@ -552,6 +705,18 @@ fn extract_provider_paths(path: &Path) -> Option<(String, String)> {
             if let Some(paths) = extract_pi_family_paths(path) {
                 return Some(paths);
             }
+            // Qoder IDE also stores transcripts directly under projects/,
+            // without the per-project subdirectory used by the CLI.
+            if let Some(dir) = path.parent().filter(|dir| dir.ends_with("projects")) {
+                if providers::qoder::is_transcript_name(path)
+                    && providers::qoder::is_session_path(&path.to_string_lossy())
+                {
+                    return Some((
+                        dir.to_string_lossy().into_owned(),
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
             if let Some((project_path, session_path)) = extract_paths(path) {
                 return Some((
                     project_path.to_string_lossy().to_string(),
@@ -560,6 +725,7 @@ fn extract_provider_paths(path: &Path) -> Option<(String, String)> {
             }
             extract_codex_paths(path)
         }
+        "zst" if providers::codex::is_rollout_jsonl(path) => extract_codex_paths(path),
         // Kimi state files and OpenCode storage files
         "json" => extract_vibe_paths(path)
             .or_else(|| extract_kimi_paths(path))
@@ -690,9 +856,22 @@ fn resolve_antigravity_change(change: AntigravityChange) -> (String, String) {
     }
 }
 
-fn handle_file_event(app_handle: &AppHandle, event: &DebouncedEvent) {
-    let Some(watch_event) = to_file_watch_event(event) else {
-        return;
+fn handle_file_event(app_handle: &AppHandle, event: Change<'_>) {
+    let watch_event = match event {
+        Change::File(file) => {
+            let Some(event) = to_file_watch_event(file) else {
+                return;
+            };
+            event
+        }
+        // Only a window with this exact session open will fill in the
+        // project. Never broadcast a store-wide reload for a metadata check.
+        Change::Opened(session) => FileWatchEvent {
+            project_path: String::new(),
+            session_path: session.to_owned(),
+            event_type: "session-file-changed".into(),
+            journal_age_ms: None,
+        },
     };
 
     // No search-cache invalidation here: the search cache validates each
@@ -702,6 +881,18 @@ fn handle_file_event(app_handle: &AppHandle, event: &DebouncedEvent) {
     if let Err(e) = app_handle.emit(&watch_event.event_type, &watch_event) {
         log::error!("Failed to emit file watch event: {e}");
     }
+}
+
+/// Only the main Copilot CLI transcript is the session file. The viewer
+/// knows the selected project's cwd. There is no need to read the whole log.
+fn extract_copilot_paths(path: &Path) -> Option<(String, String)> {
+    let dir = path.parent()?;
+    (path.ends_with("events.jsonl") && dir.parent()?.ends_with("session-state")).then(|| {
+        (
+            dir.to_string_lossy().into_owned(),
+            path.to_string_lossy().into_owned(),
+        )
+    })
 }
 
 /// Extract project path and session path from a `.jsonl` file path
@@ -741,8 +932,8 @@ fn extract_paths(path: &Path) -> Option<(PathBuf, PathBuf)> {
 /// Extract Codex session identifier from rollout log files.
 ///
 /// Codex rollout files are watched from `~/.codex/sessions` and
-/// `~/.codex/archived_sessions`. We always emit a stable pseudo-project key so
-/// the frontend can at least refresh active sessions by `session_path`.
+/// `~/.codex/archived_sessions`. The placeholder is resolved to a project
+/// only when a changed file produces an event.
 fn extract_codex_paths(path: &Path) -> Option<(String, String)> {
     let filename = path.file_name()?.to_string_lossy();
     if !filename.starts_with("rollout-") {
@@ -1156,6 +1347,203 @@ mod tests {
     }
 
     #[test]
+    fn watches_only_gemini_chat_directories_and_session_files() {
+        let home = TempDir::new().unwrap();
+        let base = home.path().join(".gemini");
+        let project = base.join("tmp/alpha");
+        let chats = project.join("chats");
+        for path in [&chats, &project.join("cache"), &base.join("tmp/beta")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&project, base.join("tmp/other")).unwrap();
+            std::os::unix::fs::symlink(&chats, base.join("tmp/beta/chats")).unwrap();
+        }
+        assert_eq!(
+            gemini_watch_roots(&base).as_slice(),
+            std::slice::from_ref(&chats)
+        );
+        for file in ["session-new.jsonl", "session-old.json"] {
+            let path = chats.join(file);
+            assert_eq!(
+                providers::gemini::watch_event(&path),
+                Some((
+                    format!("gemini://{}", project.display()),
+                    path.to_string_lossy().into_owned()
+                ))
+            );
+        }
+        for path in [
+            chats.join("state.jsonl"),
+            project.join("cache/session-log.jsonl"),
+        ] {
+            assert!(providers::gemini::watch_event(&path).is_none());
+        }
+    }
+
+    #[test]
+    fn copilot_routes_only_main_event_files() {
+        let base = Path::new(".copilot/session-state/abc");
+        let file = base.join("events.jsonl");
+        assert_eq!(
+            extract_copilot_paths(&file),
+            Some((
+                base.to_string_lossy().into_owned(),
+                file.to_string_lossy().into_owned()
+            ))
+        );
+        assert!(extract_copilot_paths(&base.join("tmp/events.jsonl")).is_none());
+        assert!(extract_copilot_paths(&base.join("debug.jsonl")).is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn only_nonempty_journal_notices_report_the_age_of_the_observed_write() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("opencode.db");
+        let wal = dir.path().join("opencode.db-wal");
+        let notice = |path: &Path| {
+            let event = to_file_watch_event(&DebouncedEvent {
+                path: path.to_owned(),
+                kind: DebouncedEventKind::Any,
+            })
+            .unwrap();
+            serde_json::to_value(event).unwrap()
+        };
+        std::fs::write(&db, b"main").unwrap();
+        assert!(notice(&db).get("journalAgeMs").is_none());
+        std::fs::write(&wal, b"commit").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(3);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wal)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        let json = notice(&wal);
+        assert!(json["journalAgeMs"].as_u64().is_some_and(|ms| ms >= 2000));
+        assert_eq!(json["sessionPath"], "opencode://*");
+        std::fs::write(&wal, b"").unwrap();
+        assert!(notice(&wal).get("journalAgeMs").is_none());
+        std::fs::write(&wal, b"commit").unwrap();
+        assert!(notice(&wal)["journalAgeMs"].is_u64());
+        std::fs::remove_file(&wal).unwrap();
+        assert!(notice(&wal).get("journalAgeMs").is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn a_transient_wal_disappearing_without_a_seen_change_does_not_reload_the_store() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("opencode.db");
+        let wal = dir.path().join("opencode.db-wal");
+        std::fs::write(&db, b"current").unwrap();
+        prime_watch_signatures(dir.path());
+        let event = DebouncedEvent {
+            path: wal.clone(),
+            kind: DebouncedEventKind::Any,
+        };
+        assert!(to_file_watch_event(&event).is_none());
+        // A first reader can leave an empty WAL behind without a write.
+        std::fs::write(&wal, b"").unwrap();
+        assert!(to_file_watch_event(&event).is_none());
+        prime_watch_signatures(dir.path());
+        std::fs::remove_file(&wal).unwrap();
+        assert!(to_file_watch_event(&event).is_none());
+        std::fs::write(&wal, b"new commit").unwrap();
+        assert!(to_file_watch_event(&event).is_some());
+        assert!(to_file_watch_event(&event).is_none());
+        std::fs::write(&wal, b"").unwrap();
+        assert!(to_file_watch_event(&event).is_some());
+        assert!(to_file_watch_event(&event).is_none());
+        std::fs::write(&wal, b"second commit").unwrap();
+        assert!(to_file_watch_event(&event).is_some());
+        std::fs::remove_file(wal).unwrap();
+        assert!(to_file_watch_event(&event).is_some());
+        assert!(to_file_watch_event(&event).is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn unmapped_event_trees_are_not_walked_on_startup() {
+        let home = crate::test_utils::SandboxHome::new();
+        let root = home.path().join(".openhands/sessions");
+        let events = root.join("session-1/events");
+        std::fs::create_dir_all(&events).unwrap();
+        assert!(extract_provider_paths(&events.join("1.json")).is_none());
+        assert!(!collect_watch_paths().contains(&root));
+    }
+
+    #[test]
+    fn watcher_commits_one_batch_even_when_a_root_disappears() {
+        struct Batch<'a> {
+            attempted: &'a mut Vec<PathBuf>,
+            committed: &'a mut bool,
+            fail_start: bool,
+        }
+
+        impl notify::PathsMut for Batch<'_> {
+            fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+                assert_eq!(mode, RecursiveMode::Recursive);
+                self.attempted.push(path.to_owned());
+                if path == Path::new("gone") {
+                    return Err(notify::Error::path_not_found());
+                }
+                Ok(())
+            }
+
+            fn remove(&mut self, _: &Path) -> notify::Result<()> {
+                unreachable!("this batch starts a new watcher")
+            }
+
+            fn commit(self: Box<Self>) -> notify::Result<()> {
+                assert!(!*self.committed);
+                *self.committed = true;
+                if self.fail_start {
+                    return Err(notify::Error::generic("stream failed to start"));
+                }
+                Ok(())
+            }
+        }
+
+        for fail_start in [false, true] {
+            let roots = ["first", "gone", "last"].map(PathBuf::from);
+            let mut attempted = Vec::new();
+            let mut committed = false;
+            let batch = Box::new(Batch {
+                attempted: &mut attempted,
+                committed: &mut committed,
+                fail_start,
+            });
+            let result = register_watch_roots(batch, roots.to_vec());
+            assert_eq!(attempted, roots);
+            assert!(committed);
+            if fail_start {
+                assert!(result.is_err(), "no live roots on a failed commit");
+            } else {
+                assert_eq!(result.unwrap(), [roots[0].clone(), roots[2].clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn exit_does_not_wait_for_watcher_registration() {
+        let state = WatcherState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let registering = state.running.lock().unwrap();
+            scope.spawn(|| {
+                state.stop_on_exit();
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(registering);
+            result.expect("exit must return before the registration lock is released");
+        });
+    }
+
+    #[test]
     fn watcher_sync_is_idempotent_and_follows_root_changes() {
         let (_dir, roots) = temp_roots(2);
         let state = WatcherState::default();
@@ -1212,7 +1600,30 @@ mod tests {
     }
 
     #[test]
-    fn watcher_sync_without_a_watchable_root_runs_nothing() {
+    fn database_only_sync_keeps_the_open_session_subscription_until_disabled() {
+        let state = WatcherState::default();
+        // The public result describes native directory registration. A
+        // desktop with only databases needs the open-session listener too.
+        assert_eq!(
+            state.sync(|| Some(Vec::new()), |_| {}),
+            WatcherSync::Disabled
+        );
+        let listener = || {
+            let guard = state.running.lock().unwrap();
+            std::sync::Arc::downgrade(guard.recent.as_ref().unwrap())
+        };
+        let initial = listener();
+        assert_eq!(
+            state.sync(|| Some(Vec::new()), |_| {}),
+            WatcherSync::Disabled
+        );
+        assert!(initial.ptr_eq(&listener()));
+        assert_eq!(state.sync(|| None, |_| {}), WatcherSync::Off);
+        assert!(initial.upgrade().is_none());
+    }
+
+    #[test]
+    fn watcher_sync_without_a_watchable_root_has_no_native_stream() {
         let (dir, roots) = temp_roots(1);
         let state = WatcherState::default();
         assert_eq!(state.sync(|| Some(roots), |_| {}), WatcherSync::Started(1));
@@ -1251,15 +1662,25 @@ mod tests {
         state.sync(
             || Some(roots.clone()),
             move |event| {
-                let _ = tx.lock().unwrap().send(event.path.clone());
+                let path = match event {
+                    Change::File(event) => event.path.clone(),
+                    Change::Opened(_) => return,
+                };
+                let _ = tx.lock().unwrap().send(path);
             },
         );
 
         // The platform backend (FSEvents on macOS) can go live a moment
         // after registration returns and drops events from before that, so
         // the session keeps growing until the watcher reports it.
+        //
+        // The deadline is long because delivery latency belongs to the OS,
+        // not to us: while other processes churn files (a parallel cargo
+        // build), FSEvents delivered this event 6-32 s late in local runs
+        // (#911), while CPU load alone kept it near 1 s. A passing run returns
+        // on the first event, so the bound only costs time when it fails.
         let session = roots[0].join("session.jsonl");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let seen = loop {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
@@ -1451,6 +1872,33 @@ mod tests {
             kind: DebouncedEventKind::Any,
         };
         assert!(to_file_watch_event(&repeated).is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn atomic_replacement_with_same_size_and_timestamp_emits_once() {
+        let home = crate::test_utils::SandboxHome::new();
+        let project = home.path().join(".claude/projects/example");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("session.jsonl");
+        std::fs::write(&path, b"old\n").unwrap();
+        let old_time = path.metadata().unwrap().modified().unwrap();
+        prime_watch_signatures(&project);
+        let replacement = project.join("replacement");
+        std::fs::write(&replacement, b"new\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let event = DebouncedEvent {
+            path,
+            kind: DebouncedEventKind::Any,
+        };
+        assert!(to_file_watch_event(&event).is_some());
+        assert!(to_file_watch_event(&event).is_none());
     }
 
     #[test]

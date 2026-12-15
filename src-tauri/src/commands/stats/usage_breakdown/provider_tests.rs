@@ -173,6 +173,109 @@ async fn unknown_provider_and_mismatched_project_are_request_errors() {
     assert!(get_usage_breakdown(request).await.is_err());
 }
 
+/// A CLI-only installation, then a desktop installation with one real
+/// usage record and one mirrored CLI summary (#890). No input from an
+/// external account is needed to reproduce the CLI's report.
+#[tokio::test]
+#[serial]
+async fn agy_cli_breakdown_and_totals_follow_transcript_changes_beside_desktop() {
+    let home = SandboxHome::new();
+    let cli = home.path().join(".gemini/antigravity-cli");
+    let dir = cli.join("brain/cli-run");
+    let transcript = dir.join(".system_generated/logs/transcript_full.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        cli.join("history.jsonl"),
+        json!({
+            "display":"prompt","workspace":"/work/demo","conversationId":"cli-run"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prompt = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT",
+        "created_at":"2026-10-16T10:00:00Z","content":"<USER_REQUEST>prompt</USER_REQUEST>"});
+    let reply = json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE",
+        "created_at":"2026-10-16T10:01:00Z","content":"answer","model":"gemini-3.1-pro-low",
+        "input_tokens":6,"output_tokens":8,"cache_read_tokens":7});
+    let data = format!("{prompt}\n{reply}\n");
+    fs::write(&transcript, &data).unwrap();
+    let name = "antigravity";
+    let project = "antigravity-cli:///work/demo".to_string();
+    let session = get_session_token_stats(dir.to_string_lossy().into_owned(), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(session.total_tokens, 21);
+    assert_eq!(session.message_count, 2);
+    assert_eq!(session.total_cache_read_tokens, 7);
+    assert_eq!(session.project_name, "demo");
+    let page = get_project_token_stats(project.clone(), None, None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].total_tokens, 21);
+    let stats = get_project_stats_summary(project.clone(), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((stats.total_tokens, stats.total_messages), (21, 2));
+    let single = get_usage_breakdown(project_request(name, project.clone()))
+        .await
+        .unwrap();
+    assert_eq!(total_tokens(&single), 21);
+    assert_eq!(single.sessions[0].session_ref.project_path, project);
+
+    let global = |mode| {
+        get_global_stats_summary(
+            home.path().to_string_lossy().into_owned(),
+            Some(vec![name.to_owned()]),
+            mode,
+            None,
+            None,
+            None,
+        )
+    };
+    let cli_only = global(None).await.unwrap();
+    assert_eq!((cli_only.total_tokens, cli_only.total_messages), (21, 2));
+    let breakdown = || get_usage_breakdown(all_request(&[name], home.path()));
+    assert_eq!(total_tokens(&breakdown().await.unwrap()), 21);
+
+    let desktop = home.path().join(".gemini/antigravity");
+    let native = desktop.join(".token-monitor/rpc-cache/v1/native");
+    fs::create_dir_all(&native).unwrap();
+    let row = json!({"recordType":"usage","sessionId":"native","sequence":1,"model":"gemini",
+        "inputTokens":9,"outputTokens":1,"totalTokens":10,
+        "raw":{"chatModel":{"chatStartMetadata":{"createdAt":"2026-10-16T10:03:00Z"}}}});
+    fs::write(native.join("usage.jsonl"), format!("{row}\n")).unwrap();
+    let db = rusqlite::Connection::open(desktop.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,
+           title TEXT, step_count INTEGER, workspace_uris TEXT, source TEXT);
+         INSERT INTO conversation_summaries VALUES ('cli-run','mirror',2,'[\"file:///work/demo\"]',
+             'CORTEX_TRAJECTORY_SOURCE_CLI');",
+    )
+    .unwrap();
+    drop(db);
+    let mixed = global(None).await.unwrap();
+    assert_eq!((mixed.total_sessions, mixed.total_tokens), (2, 31));
+    let both = breakdown().await.unwrap();
+    assert_eq!(total_tokens(&both), 31);
+    assert_eq!(coverage(&both, name).sessions_scanned, 2);
+
+    let more = json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE",
+        "created_at":"2026-10-17T01:00:00Z","content":"added","output_tokens":4});
+    fs::write(&transcript, format!("{data}{more}\n")).unwrap();
+    assert_eq!(global(None).await.unwrap().total_tokens, 35);
+    assert_eq!(total_tokens(&breakdown().await.unwrap()), 35);
+    let late = get_project_stats_summary(
+        project,
+        Some("2026-10-17T00:00:00Z".into()),
+        None,
+        Some("conversation_only".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!((late.total_tokens, late.total_messages), (4, 1));
+}
+
 #[tokio::test]
 #[serial]
 async fn codex_virtual_path_project_matches_legacy_summary() {

@@ -616,19 +616,20 @@ fn provider_all_sessions(
     report: &ScanReport,
 ) -> Vec<(String, ClaudeSession)> {
     if provider == StatsProvider::Antigravity {
-        let Some(root) = crate::commands::antigravity::resolve_antigravity_root() else {
-            scan.sources_failed += 1;
-            return Vec::new();
-        };
-        let root = root.to_string_lossy().to_string();
-        return match load_sessions_reporting(provider, &root, report) {
-            Ok(sessions) => sessions.into_iter().map(|s| (root.clone(), s)).collect(),
-            Err(error) => {
-                log::warn!("usage breakdown: antigravity: {error}");
-                scan.sources_failed += 1;
-                Vec::new()
+        let mut tasks = crate::providers::antigravity_cli::stats_sessions();
+        if let Some(root) = crate::commands::antigravity::resolve_antigravity_root() {
+            let root = root.to_string_lossy().into_owned();
+            match load_sessions_reporting(provider, &root, report) {
+                Ok(sessions) => tasks.extend(sessions.into_iter().map(|s| (root.clone(), s))),
+                Err(error) => {
+                    log::warn!("usage breakdown: antigravity: {error}");
+                    scan.sources_failed += 1;
+                }
             }
-        };
+        } else if tasks.is_empty() {
+            scan.sources_failed += 1;
+        }
+        return tasks;
     }
     let projects = match scan_projects_reporting(provider, report) {
         Ok(projects) => projects,
@@ -638,8 +639,28 @@ fn provider_all_sessions(
             return Vec::new();
         }
     };
+    // The same one-pass grouping as the global summary. Keep coverage
+    // reporting for unreadable rollouts and the scanner's project order.
+    let mut grouped = if provider == StatsProvider::Codex && !projects.is_empty() {
+        match crate::providers::codex::load_sessions_by_cwd_reporting(report) {
+            Ok(sessions) => Some(sessions),
+            Err(error) => {
+                log::warn!("usage breakdown: codex: {error}");
+                scan.sources_failed += 1;
+                return Vec::new();
+            }
+        }
+    } else {
+        None
+    };
     let mut tasks = Vec::new();
     for project in projects {
+        if let Some(sessions) = &mut grouped {
+            if let Some(group) = sessions.remove(&project.actual_path) {
+                tasks.extend(group.into_iter().map(|s| (project.path.clone(), s)));
+            }
+            continue;
+        }
         match load_sessions_reporting(provider, &project.path, report) {
             Ok(sessions) => tasks.extend(sessions.into_iter().map(|s| (project.path.clone(), s))),
             Err(error) => {
@@ -811,7 +832,9 @@ fn load_provider_session(
     tree: Option<&SessionTree>,
     mode: StatsMode,
 ) -> Result<Option<FileContributions>, String> {
-    if provider == StatsProvider::Antigravity {
+    if provider == StatsProvider::Antigravity
+        && !crate::providers::antigravity_cli::owns_session_path(&session.file_path)
+    {
         let records = load_antigravity_usage_records_checked(&session.file_path)?;
         return Ok(Some(from_antigravity_records(
             &records,

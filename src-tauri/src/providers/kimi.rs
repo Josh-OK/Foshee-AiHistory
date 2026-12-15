@@ -1,5 +1,7 @@
 use super::scan_report::ScanReport;
+use super::search_hits::{by_timestamp, RankedHits};
 use super::ProviderInfo;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::utils::{
     build_provider_message, detect_git_worktree_info, is_symlink,
@@ -318,6 +320,12 @@ fn load_sessions_from_base_path_reporting(
     Ok(sessions)
 }
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    use super::message_source::Version;
+    let dir = message_dir(&get_base_path()?, session_path).ok()?;
+    Version::file(dir.join(CONTEXT_FILE))?.optional(dir.join(WIRE_FILE))
+}
+
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     // Session dirs under the kimi-code store route to the wire loader.
     if super::kimi_code::owns_session_path(session_path) {
@@ -327,10 +335,7 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     load_messages_from_base_path(&base, session_path)
 }
 
-pub fn load_messages_from_base_path(
-    base_path: &str,
-    session_path: &str,
-) -> Result<Vec<ClaudeMessage>, String> {
+fn message_dir(base_path: &str, session_path: &str) -> Result<PathBuf, String> {
     crate::utils::require_absolute_path(base_path, "Kimi base path")?;
     let base = Path::new(base_path);
     let session_dir = PathBuf::from(session_path);
@@ -341,7 +346,14 @@ pub fn load_messages_from_base_path(
     if is_symlink(&session_dir) || !session_dir.is_dir() {
         return Err("Kimi session path is not a directory".to_string());
     }
+    Ok(session_dir)
+}
 
+pub fn load_messages_from_base_path(
+    base_path: &str,
+    session_path: &str,
+) -> Result<Vec<ClaudeMessage>, String> {
+    let session_dir = message_dir(base_path, session_path)?;
     let session_id = session_dir
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -370,16 +382,24 @@ pub fn load_messages_from_base_path(
 }
 
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     // Both stores are one provider in the UI, so each gets the full `limit`
     // and they compete on recency. Handing kimi-code only the legacy store's
     // leftovers starved it outright once `~/.kimi` filled the page. Mirrors
     // the merge in `scan_projects`.
     let mut results = match get_base_path() {
-        Some(base) => search_from_base_path(&base, query, limit)?,
+        Some(base) => search_filtered(&base, query, limit, filters)?,
         None => Vec::new(),
     };
-    results.extend(super::kimi_code::search(query, limit));
-    results.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    results.extend(super::kimi_code::search_with_filters(query, limit, filters));
+    by_timestamp(&mut results);
     results.truncate(limit);
     Ok(results)
 }
@@ -389,10 +409,22 @@ pub fn search_from_base_path(
     query: &str,
     limit: usize,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    search_filtered(base_path, query, limit, &SearchFilters::unrestricted())
+}
+
+fn search_filtered(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
-    let mut results = Vec::new();
+    let mut results = RankedHits::new(limit, filters, by_timestamp);
 
     for project in scan_projects_from_path(base_path)? {
+        if !filters.matches_project(Some(&project.path), Some(&project.name)) {
+            continue;
+        }
         for session in load_sessions_from_base_path(base_path, &project.path, false)? {
             for mut message in load_messages_from_base_path(base_path, &session.file_path)? {
                 if let Some(content) = &message.content {
@@ -400,8 +432,8 @@ pub fn search_from_base_path(
                         message.project_name = Some(project.name.clone());
                         message.project_path = Some(project.path.clone());
                         results.push(message);
-                        if results.len() >= limit {
-                            return Ok(results);
+                        if results.source_full() {
+                            return Ok(results.into_candidates());
                         }
                     }
                 }
@@ -409,10 +441,10 @@ pub fn search_from_base_path(
         }
     }
 
-    Ok(results)
+    Ok(results.into_candidates())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SessionInfo {
     session_id: String,
     cwd: Option<String>,
@@ -427,6 +459,23 @@ struct SessionInfo {
 /// A session directory's listing metadata. A context file that cannot be
 /// read is recorded in `report`.
 fn extract_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
+    use super::message_source::Version;
+    super::summary_cache::read(
+        PROVIDER_ID,
+        session_dir,
+        || {
+            if is_symlink(session_dir) || !report.is_empty() {
+                return None;
+            }
+            Version::file(session_dir.join(CONTEXT_FILE))?
+                .optional(session_dir.join(WIRE_FILE))?
+                .optional(session_dir.join(STATE_FILE))
+        },
+        || read_session_info(session_dir, report),
+    )
+}
+
+fn read_session_info(session_dir: &Path, report: &ScanReport) -> Option<SessionInfo> {
     if is_symlink(session_dir) || !report.is_dir(session_dir) {
         return None;
     }

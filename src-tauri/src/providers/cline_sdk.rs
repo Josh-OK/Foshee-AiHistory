@@ -175,7 +175,7 @@ fn display_user_text(text: &str) -> &str {
 
 /// The lead transcript of a session; subagent and team-task transcripts in the
 /// same directory are other files and are never opened here.
-fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
+pub(super) fn transcript_path(root: &Path, id: &str) -> Result<PathBuf, String> {
     if !is_valid_session_id(id) {
         return Err(format!("Invalid Cline session id: {id}"));
     }
@@ -184,6 +184,11 @@ fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
     if is_symlink(&session_dir) || is_symlink(&path) || !path.is_file() {
         return Err(format!("Cline transcript not found for session {id}"));
     }
+    Ok(path)
+}
+
+fn read_transcript(root: &Path, id: &str) -> Result<Vec<Value>, String> {
+    let path = transcript_path(root, id)?;
     let data =
         fs::read_to_string(&path).map_err(|e| format!("Failed to read Cline transcript: {e}"))?;
     let value: Value = serde_json::from_str(&data)

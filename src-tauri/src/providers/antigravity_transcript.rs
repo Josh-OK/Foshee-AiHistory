@@ -169,7 +169,7 @@ impl<'a> StepReader<'a> {
             return None;
         };
 
-        Some(build_provider_message(
+        let mut message = build_provider_message(
             self.provider,
             uuid,
             self.session_id,
@@ -178,7 +178,28 @@ impl<'a> StepReader<'a> {
             Some(role),
             Some(Value::Array(blocks)),
             None,
-        ))
+        );
+        if role == "assistant" {
+            message.model = text("model").map(str::to_owned);
+            // agy writes uncached input and cache reads separately. Output
+            // already includes the reasoning portion. Older steps omit usage.
+            let count = |name: &str| u32::try_from(rec.get(name)?.as_u64()?).ok();
+            let input_tokens = count("input_tokens");
+            let output_tokens = count("output_tokens");
+            let cache_read_input_tokens = count("cache_read_tokens");
+            if input_tokens.is_some()
+                || output_tokens.is_some()
+                || cache_read_input_tokens.is_some()
+            {
+                message.usage = Some(crate::models::TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_input_tokens,
+                    ..Default::default()
+                });
+            }
+        }
+        Some(message)
     }
 }
 
@@ -233,6 +254,37 @@ mod tests {
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+    }
+
+    #[test]
+    fn agy_planner_counters_are_disjoint_and_optional() {
+        // agy 1.5.30, Gemini endpoint: 13 prompt (7 cached), 5 response
+        // and 3 thought tokens became 6 + 7 + 8 in transcript_full.jsonl.
+        let mut steps = StepReader::new("antigravity", "run");
+        let mut record = json!({"step_index": 1, "source":"MODEL","type":"PLANNER_RESPONSE",
+            "model":"gemini-3.1-pro-low","input_tokens":6,"cache_read_tokens":7,
+            "output_tokens":8,"content":"answer"});
+        let answer = steps.step(&record, 0, "").unwrap();
+        assert_eq!(answer.model.as_deref(), Some("gemini-3.1-pro-low"));
+        let usage = answer.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(6));
+        assert_eq!(usage.cache_read_input_tokens, Some(7));
+        assert_eq!(usage.output_tokens, Some(8));
+        assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.reasoning_tokens, None);
+
+        record["input_tokens"] = json!(-4);
+        record["output_tokens"] = json!(u64::MAX);
+        record["cache_read_tokens"] = json!(0);
+        let partial = steps.step(&record, 1, "").unwrap().usage.unwrap();
+        assert_eq!(partial.cache_read_input_tokens, Some(0));
+        assert!(partial.input_tokens.is_none() && partial.output_tokens.is_none());
+        record["cache_read_tokens"] = Value::Null;
+        assert!(steps.step(&record, 2, "").unwrap().usage.is_none());
+        record["type"] = json!("USER_INPUT");
+        record["input_tokens"] = json!(6);
+        let user = steps.step(&record, 3, "").unwrap();
+        assert!(user.model.is_none() && user.usage.is_none());
     }
 
     #[test]

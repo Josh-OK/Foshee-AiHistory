@@ -56,6 +56,7 @@
 //! for a session; the id alone locates the store under the root. Stores are
 //! opened read-only (the IDE may be running) and never written.
 
+use crate::commands::session::SearchFilters;
 use crate::commands::stats::session_files::open_session_file;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::ProviderInfo;
@@ -654,6 +655,9 @@ fn read_conversation(
     session_id: &str,
     db: &Path,
 ) -> Result<Conversation, String> {
+    // A checkpoint and all its referenced blobs belong to one snapshot.
+    // This also avoids opening a read transaction per blob.
+    let _snapshot = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let meta = read_agent_meta(conn)?;
     let Some(root_id) = meta.root_blob_id.as_deref() else {
         // No checkpoint yet: nothing was said.
@@ -1116,36 +1120,9 @@ fn file_block(part: &Value) -> Value {
 // Projects and sessions
 // ============================================================================
 
-/// One listed session's aggregates.
-struct SessionSummary {
-    dir: SessionDir,
-    conversation: Conversation,
-    last_modified_ms: u64,
-}
-
-impl SessionSummary {
-    fn visible_count(&self) -> usize {
-        self.conversation.messages.len()
-    }
-
-    fn first_ms(&self) -> Option<String> {
-        self.conversation
-            .messages
-            .first()
-            .map(|m| m.timestamp.clone())
-    }
-
-    fn last_ms(&self) -> Option<String> {
-        self.conversation
-            .messages
-            .last()
-            .map(|m| m.timestamp.clone())
-    }
-}
-
-/// Read one session's store; `None` (logged) when it cannot be read, and
-/// for a store with no conversation.
-fn summarize_session(dir: SessionDir) -> Option<SessionSummary> {
+/// Read only the store here. The project and title in meta.json are
+/// refreshed independently during every directory walk.
+fn session_conversation(dir: &SessionDir) -> Option<Conversation> {
     let conversation =
         match open_db(&dir.db).and_then(|conn| read_conversation(&conn, &dir.id, &dir.db)) {
             Ok(conversation) => conversation,
@@ -1154,15 +1131,46 @@ fn summarize_session(dir: SessionDir) -> Option<SessionSummary> {
                 return None;
             }
         };
-    if conversation.messages.is_empty() {
-        return None;
-    }
-    let last_modified_ms = store_mtime_ms(&dir.db).unwrap_or(0);
-    Some(SessionSummary {
-        dir,
-        conversation,
-        last_modified_ms,
-    })
+    (!conversation.messages.is_empty()).then_some(conversation)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionSummary {
+    first: String,
+    last: String,
+    count: usize,
+    title: Option<String>,
+    has_tool_use: bool,
+    has_errors: bool,
+    last_modified_ms: u64,
+}
+
+fn summarize_session(dir: &SessionDir) -> Option<SessionSummary> {
+    super::summary_cache::read(
+        PROVIDER,
+        &dir.db,
+        || super::message_source::Version::database(dir.db.clone()),
+        || {
+            let conversation = session_conversation(dir)?;
+            let messages = &conversation.messages;
+            Some(SessionSummary {
+                count: messages.len(),
+                first: messages.first()?.timestamp.clone(),
+                last: messages.last()?.timestamp.clone(),
+                title: conversation
+                    .name
+                    .or_else(|| first_user_text(messages))
+                    .map(|s| summarize(&s)),
+                has_tool_use: has_block(messages, |b| {
+                    b.get("type").and_then(Value::as_str) == Some("tool_use")
+                }),
+                has_errors: has_block(messages, |b| {
+                    b.get("is_error").and_then(Value::as_bool) == Some(true)
+                }),
+                last_modified_ms: store_mtime_ms(&dir.db).unwrap_or(0),
+            })
+        },
+    )
 }
 
 fn summarize(text: &str) -> String {
@@ -1196,40 +1204,27 @@ fn has_block(messages: &[ClaudeMessage], predicate: impl Fn(&Value) -> bool) -> 
         .any(predicate)
 }
 
-fn to_session(summary: SessionSummary) -> ClaudeSession {
-    let cwd = summary.dir.cwd.as_deref();
-    let path = session_path(cwd, &summary.dir.id);
-    let messages = &summary.conversation.messages;
-    let last = summary
-        .last_ms()
-        .unwrap_or_else(|| ms_to_iso(summary.last_modified_ms));
-    let title = summary
-        .dir
-        .title
-        .clone()
-        .or_else(|| summary.conversation.name.clone())
-        .or_else(|| first_user_text(messages));
-    ClaudeSession {
+fn to_session(dir: SessionDir) -> Option<ClaudeSession> {
+    let summary = summarize_session(&dir)?;
+    let cwd = dir.cwd.as_deref();
+    let path = session_path(cwd, &dir.id);
+    Some(ClaudeSession {
         session_id: path.clone(),
-        actual_session_id: summary.dir.id.clone(),
+        actual_session_id: dir.id,
         file_path: path,
         project_name: project_display_name(cwd),
-        message_count: summary.visible_count(),
-        first_message_time: summary.first_ms().unwrap_or_else(|| last.clone()),
-        last_message_time: last,
+        message_count: summary.count,
+        first_message_time: summary.first,
+        last_message_time: summary.last,
         last_modified: ms_to_iso(summary.last_modified_ms),
-        has_tool_use: has_block(messages, |b| {
-            b.get("type").and_then(Value::as_str) == Some("tool_use")
-        }),
-        has_errors: has_block(messages, |b| {
-            b.get("is_error").and_then(Value::as_bool) == Some(true)
-        }),
-        summary: title.map(|t| summarize(&t)),
+        has_tool_use: summary.has_tool_use,
+        has_errors: summary.has_errors,
+        summary: dir.title.map(|t| summarize(&t)).or(summary.title),
         is_renamed: false,
         provider: Some(PROVIDER.to_string()),
         storage_type: Some("sqlite".to_string()),
         entrypoint: None,
-    }
+    })
 }
 
 /// Scan every session store, grouped into projects by `cwd`. A store that
@@ -1242,13 +1237,13 @@ pub fn scan_projects() -> Result<Vec<ClaudeProject>, String> {
         last_ms: u64,
     }
     let mut groups: BTreeMap<Option<String>, Acc> = BTreeMap::new();
-    for summary in discover_sessions()
-        .into_iter()
-        .filter_map(summarize_session)
-    {
-        let acc = groups.entry(summary.dir.cwd.clone()).or_default();
+    for dir in discover_sessions() {
+        let Some(summary) = summarize_session(&dir) else {
+            continue;
+        };
+        let acc = groups.entry(dir.cwd).or_default();
         acc.sessions += 1;
-        acc.messages += summary.visible_count();
+        acc.messages += summary.count;
         acc.last_ms = acc.last_ms.max(summary.last_modified_ms);
     }
     let mut projects: Vec<ClaudeProject> = groups
@@ -1284,8 +1279,7 @@ pub fn load_sessions(
     let mut sessions: Vec<ClaudeSession> = discover_sessions()
         .into_iter()
         .filter(|dir| dir.cwd == cwd)
-        .filter_map(summarize_session)
-        .map(to_session)
+        .filter_map(to_session)
         .collect();
     sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
     Ok(sessions)
@@ -1294,33 +1288,60 @@ pub fn load_sessions(
 /// All messages of one session, in conversation order. A store that cannot
 /// be read is an error.
 pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
-    let (_, id) = parse_session_path(session_path)?;
-    let dir = find_session(&id).ok_or_else(|| format!("Cursor ACP session not found: {id}"))?;
+    let dir = message_dir(session_path)?;
     let conn = open_db(&dir.db)?;
     Ok(read_conversation(&conn, &dir.id, &dir.db)?.messages)
 }
 
+fn message_dir(session_path: &str) -> Result<SessionDir, String> {
+    let (_, id) = parse_session_path(session_path)?;
+    find_session(&id).ok_or_else(|| format!("Cursor ACP session not found: {id}"))
+}
+
+pub(super) fn message_db(session_path: &str) -> Result<PathBuf, String> {
+    Ok(message_dir(session_path)?.db)
+}
+
 /// Case-insensitive search across every session, `limit`-capped.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     if query.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
-    for summary in discover_sessions()
-        .into_iter()
-        .filter_map(summarize_session)
-    {
+    for dir in discover_sessions() {
         if results.len() >= limit {
             break;
         }
-        let cwd = summary.dir.cwd.as_deref();
+        let cwd = dir.cwd.as_deref();
         let project = project_path(cwd);
-        for mut message in summary.conversation.messages {
+        let name = project_display_name(cwd);
+        if !filters.matches_project(Some(&project), Some(&name)) {
+            continue;
+        }
+        let Some(conversation) = session_conversation(&dir) else {
+            continue;
+        };
+        for mut message in conversation.messages {
             if results.len() >= limit {
                 break;
             }
             if message.subtype.as_deref() == Some(UNDECODED_SUBTYPE) {
+                continue;
+            }
+            if !filters.matches_message(&message) {
                 continue;
             }
             let matched = message
@@ -1328,13 +1349,13 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
                 .as_ref()
                 .is_some_and(|c| search_json_value_case_insensitive(c, &query_lower));
             if matched {
-                message.project_name = Some(project_display_name(cwd));
+                message.project_name = Some(name.clone());
                 message.project_path = Some(project.clone());
                 results.push(message);
             }
         }
     }
-    Ok(results)
+    results
 }
 
 #[cfg(test)]
@@ -1582,6 +1603,27 @@ pub(crate) mod tests {
 
     #[test]
     #[serial]
+    fn transcript_sees_new_checkpoints_and_releases_the_previous_read() {
+        let home = crate::test_utils::SandboxHome::new();
+        let store = new_session(home.path(), SESSION_A, Some(CWD_UNIX), None);
+        let db = session_folder(home.path(), SESSION_A).join(DB_FILE);
+        let reader = open_db(&db).unwrap();
+        let first = store.json(&json!({"role":"user","content":[{"type":"text","text":"first"}]}));
+        store.point_meta(&store.root(&[&first], &[], &[]), "old");
+        let old = read_conversation(&reader, SESSION_A, &db).unwrap();
+        assert_eq!(old.messages.len(), 1);
+        assert!(reader.is_autocommit());
+        let second =
+            store.json(&json!({"role":"assistant","content":[{"type":"text","text":"next"}]}));
+        store.point_meta(&store.root(&[&first, &second], &[], &[]), "new");
+        let new = read_conversation(&reader, SESSION_A, &db).unwrap();
+        assert_eq!(new.messages.len(), 2);
+        assert_eq!(new.name.as_deref(), Some("new"));
+        assert!(reader.is_autocommit());
+    }
+
+    #[test]
+    #[serial]
     fn messages_follow_the_root_with_context_dropped_and_times_from_turns() {
         let home = crate::test_utils::SandboxHome::new();
         let store = new_session(home.path(), SESSION_A, Some(CWD_UNIX), None);
@@ -1640,6 +1682,30 @@ pub(crate) mod tests {
                 .map(ms_to_iso)
                 .to_vec()
         );
+    }
+
+    #[test]
+    #[serial]
+    fn listing_rechecks_meta_even_when_store_has_not_changed() {
+        let home = crate::test_utils::SandboxHome::new();
+        seed_tool_session(
+            &new_session(home.path(), SESSION_A, Some(CWD_UNIX), Some("One")),
+            "hello",
+        );
+        let project = project_path(Some(CWD_UNIX));
+        let sessions = || load_sessions(&project, false).unwrap();
+        assert_eq!(sessions()[0].summary.as_deref(), Some("One"));
+        let meta = session_folder(home.path(), SESSION_A).join(META_FILE);
+        fs::write(&meta, json!({"cwd":CWD_UNIX, "title":"Two"}).to_string()).unwrap();
+        assert_eq!(sessions()[0].summary.as_deref(), Some("Two"));
+        fs::write(
+            &meta,
+            json!({"cwd":CWD_WINDOWS, "title":"Moved"}).to_string(),
+        )
+        .unwrap();
+        assert!(sessions().is_empty());
+        let moved = load_sessions(&project_path(Some(CWD_WINDOWS)), false).unwrap();
+        assert_eq!(moved[0].summary.as_deref(), Some("Moved"));
     }
 
     #[test]

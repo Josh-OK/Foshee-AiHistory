@@ -21,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod cache;
+mod provider_cache;
 mod recording;
 use recording::TokenRecordingEvidence;
 #[cfg(all(test, unix))]
@@ -298,6 +299,7 @@ fn should_include_stats_entry(
 fn is_synthetic_antigravity_prompt(message: &ClaudeMessage) -> bool {
     message.provider.as_deref() == Some("antigravity")
         && message.message_type == "user"
+        && message.subtype.as_deref() == Some(providers::antigravity::USAGE_PROMPT)
         && message.usage.is_none()
 }
 
@@ -478,9 +480,10 @@ fn detect_project_provider(project_path: &str) -> StatsProvider {
     } else if project_path.starts_with("cursor://") {
         StatsProvider::Cursor
     } else if project_path.starts_with(providers::antigravity::DESKTOP_SCHEME)
+        || project_path.starts_with(providers::antigravity_cli::SCHEME)
         || is_antigravity_path(project_path)
     {
-        // Desktop projects are keyed `antigravity://<workspace>`.
+        // Both layouts are listed under the same provider.
         StatsProvider::Antigravity
     } else if is_ompi_path(project_path) {
         StatsProvider::Ompi
@@ -615,7 +618,12 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
         return StatsProvider::Kimi;
     }
 
-    if is_antigravity_path(session_path) {
+    if is_antigravity_path(session_path)
+        || providers::antigravity_cli::default_root().is_some_and(|root| {
+            Path::new(session_path).starts_with(root)
+                && providers::antigravity_cli::owns_session_path(session_path)
+        })
+    {
         return StatsProvider::Antigravity;
     }
 
@@ -662,17 +670,9 @@ fn detect_session_provider(session_path: &str) -> StatsProvider {
         return StatsProvider::Codebuddy;
     }
 
-    let is_rollout = PathBuf::from(session_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.starts_with("rollout-")
-                && std::path::Path::new(name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-        });
-
-    if is_rollout {
+    // Match the same plain and compressed names as the Codex reader. The
+    // reader validates the actual file against the active and archived roots.
+    if providers::codex::is_rollout_jsonl(Path::new(session_path)) {
         StatsProvider::Codex
     } else {
         StatsProvider::Claude
@@ -701,6 +701,13 @@ fn is_copilot_cli_session_path(session_path: &str) -> bool {
         return false;
     };
     path.starts_with(root)
+}
+
+/// Desktop workspaces and the legacy store root have a separate usage ledger.
+/// CLI projects store per-turn usage on the messages like other providers.
+fn uses_desktop_usage_records(provider: StatsProvider, project_path: &str) -> bool {
+    provider == StatsProvider::Antigravity
+        && !project_path.starts_with(providers::antigravity_cli::SCHEME)
 }
 
 fn is_antigravity_path(path: &str) -> bool {
@@ -1239,7 +1246,7 @@ fn context_tier_min_tokens(model_name: &str, context_tokens: u64) -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SessionFileStats {
     total_messages: u32,
     total_tokens: u64,
@@ -1823,10 +1830,18 @@ fn stats_provider_store(provider: StatsProvider) -> Option<providers::ProviderIn
     }
 }
 
+#[cfg(test)]
+static PROVIDER_STATS_READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn load_stats_messages(
     provider: StatsProvider,
     session_path: &str,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    #[cfg(test)]
+    PROVIDER_STATS_READS
+        .lock()
+        .unwrap()
+        .push(session_path.to_owned());
     match provider {
         StatsProvider::Aider => providers::aider::load_messages(session_path),
         StatsProvider::AmazonQ => providers::amazon_q::load_messages(session_path),
@@ -1875,6 +1890,12 @@ fn collect_provider_global_file_stats(
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> (Vec<SessionFileStats>, HashSet<String>) {
+    if matches!(
+        provider,
+        StatsProvider::Codex | StatsProvider::OpenInterpreter
+    ) {
+        return provider_cache::collect_rollouts(provider, mode, s_limit, e_limit);
+    }
     let mut project_keys = HashSet::new();
 
     if provider == StatsProvider::Cursor {
@@ -1900,21 +1921,18 @@ fn collect_provider_global_file_stats(
     }
 
     if provider == StatsProvider::Antigravity {
-        // Use the resolver that honors the external-state override so an
-        // external Antigravity root contributes to the global summary
-        // (the bare get_antigravity_root only returns the default path).
-        let Ok(root) = crate::commands::antigravity::resolve_antigravity_root()
-            .ok_or_else(|| "Cannot determine antigravity root directory".to_string())
+        // A CLI-only install has no desktop usage.jsonl. The CLI records
+        // real messages with per-turn usage in its own workspace namespace.
+        let mut all_stats = provider_cache::collect_antigravity_cli(
+            mode,
+            (s_limit.copied(), e_limit.copied()),
+            &mut project_keys,
+        );
+        let Some(sessions) = crate::commands::antigravity::resolve_antigravity_root()
+            .and_then(|root| providers::antigravity::load_desktop_sessions(&root).ok())
         else {
-            return (Vec::new(), project_keys);
+            return (all_stats, project_keys);
         };
-        // Each desktop session counts under its workspace project, the key
-        // the project list and search use, not under the store root.
-        let Ok(sessions) = providers::antigravity::load_desktop_sessions(&root) else {
-            return (Vec::new(), project_keys);
-        };
-
-        let mut all_stats = Vec::new();
         for providers::antigravity::DesktopSession {
             project_path,
             session,
@@ -2070,22 +2088,19 @@ fn collect_provider_global_file_stats(
         }
     }
 
-    // Process all sessions in parallel
+    let range = (s_limit.copied(), e_limit.copied());
+    let _reader = provider_cache::read_provider(provider);
     let all_stats: Vec<SessionFileStats> = session_tasks
         .par_iter()
         .filter_map(|(project_name, project_path, session, tree_index)| {
-            let messages =
-                load_stats_session_messages(provider, trees[*tree_index].as_ref(), session, mode)
-                    .unwrap_or_default()?;
-
-            build_global_session_file_stats_from_messages(
+            provider_cache::session_stats(
                 provider,
-                project_name.clone(),
-                project_path.clone(),
-                &messages,
                 mode,
-                s_limit,
-                e_limit,
+                range,
+                project_name,
+                project_path,
+                session,
+                trees[*tree_index].as_ref(),
             )
         })
         .collect();
@@ -3328,6 +3343,9 @@ fn resolve_provider_project_name(provider: StatsProvider, project_path: &str) ->
                 .unwrap_or_else(|| project_path.to_string())
         }
         StatsProvider::Antigravity => {
+            if let Some(workspace) = project_path.strip_prefix(providers::antigravity_cli::SCHEME) {
+                return providers::antigravity_cli::project_name_for_workspace(workspace);
+            }
             if let Ok(projects) = providers::antigravity::scan_projects() {
                 if let Some(project) = projects.into_iter().find(|p| p.path == project_path) {
                     return project.name;
@@ -3478,18 +3496,8 @@ fn resolve_provider_project_name_from_session(
             }
             "codebuddy".to_string()
         }
-        StatsProvider::Codex => {
-            if let Ok(projects) = providers::codex::scan_projects() {
-                for project in projects {
-                    if let Ok(sessions) = providers::codex::load_sessions(&project.path, false) {
-                        if sessions.iter().any(|s| s.file_path == session_path) {
-                            return project.name;
-                        }
-                    }
-                }
-            }
-            "codex".to_string()
-        }
+        StatsProvider::Codex => providers::codex::session_project(session_path)
+            .map_or_else(|| "codex".to_string(), |(name, _)| name),
         StatsProvider::Grok => {
             if let Some(project_dir) = Path::new(session_path).parent() {
                 let project_path = format!("grok://{}", project_dir.to_string_lossy());
@@ -3515,7 +3523,19 @@ fn resolve_provider_project_name_from_session(
             }
             "kimi".to_string()
         }
-        StatsProvider::Antigravity => "Antigravity".to_string(),
+        StatsProvider::Antigravity => {
+            if let (Some(root), Some(id)) = (
+                providers::antigravity_cli::default_root(),
+                Path::new(session_path).file_name().and_then(|n| n.to_str()),
+            ) {
+                if providers::antigravity_cli::owns_session_path(session_path) {
+                    let project =
+                        providers::antigravity_cli::project_path_for_conversation(&root, id);
+                    return resolve_provider_project_name(provider, &project);
+                }
+            }
+            "Antigravity".to_string()
+        }
         StatsProvider::Copilot => {
             if let Ok(projects) = providers::copilot::scan_projects() {
                 for project in projects {
@@ -3823,7 +3843,7 @@ fn get_provider_project_token_stats(
     end_date: Option<String>,
     mode: StatsMode,
 ) -> Result<PaginatedTokenStats, String> {
-    if provider == StatsProvider::Antigravity {
+    if uses_desktop_usage_records(provider, project_path) {
         let sessions = load_provider_sessions_for_stats(provider, project_path)?;
         let s_limit = parse_date_limit(start_date, "start_date");
         let e_limit = parse_date_limit(end_date, "end_date");
@@ -3916,7 +3936,7 @@ fn get_provider_project_stats_summary(
     end_date: Option<String>,
     mode: StatsMode,
 ) -> Result<ProjectStatsSummary, String> {
-    if provider == StatsProvider::Antigravity {
+    if uses_desktop_usage_records(provider, project_path) {
         let sessions = load_provider_sessions_for_stats(provider, project_path)?;
         let s_limit = parse_date_limit(start_date, "start_date");
         let e_limit = parse_date_limit(end_date, "end_date");
@@ -4284,7 +4304,7 @@ fn get_provider_session_comparison(
     start_date: Option<String>,
     end_date: Option<String>,
 ) -> Result<SessionComparison, String> {
-    if provider == StatsProvider::Antigravity {
+    if uses_desktop_usage_records(provider, project_path) {
         let sessions = load_provider_sessions_for_stats(provider, project_path)?;
         let s_limit = parse_date_limit(start_date, "start_date");
         let e_limit = parse_date_limit(end_date, "end_date");
@@ -4506,6 +4526,19 @@ pub async fn get_session_token_stats(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<SessionTokenStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_session_token_stats_blocking(session_path, start_date, end_date, stats_mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_session_token_stats_blocking(
+    session_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<SessionTokenStats, String> {
     // A prompt-history session (#764) recorded no usage: its replies were
     // deleted with the transcript.
     if crate::commands::session::prompt_history::is_session_path(&session_path) {
@@ -4518,7 +4551,9 @@ pub async fn get_session_token_stats(
     let e_limit = parse_date_limit(end_date, "end_date");
 
     if provider != StatsProvider::Claude {
-        if provider == StatsProvider::Antigravity {
+        if provider == StatsProvider::Antigravity
+            && !providers::antigravity_cli::owns_session_path(&session_path)
+        {
             let session_dir = PathBuf::from(&session_path);
             let session_id = session_dir
                 .file_name()
@@ -5015,6 +5050,28 @@ pub async fn get_project_token_stats(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<PaginatedTokenStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_project_token_stats_blocking(
+            project_path,
+            offset,
+            limit,
+            start_date,
+            end_date,
+            stats_mode,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_project_token_stats_blocking(
+    project_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<PaginatedTokenStats, String> {
     let mode = parse_stats_mode(stats_mode);
     let provider = detect_project_provider(&project_path);
     if provider != StatsProvider::Claude {
@@ -5106,6 +5163,19 @@ pub async fn get_project_token_stats(
 #[tauri::command]
 /// Return an aggregate stats summary for a project.
 pub async fn get_project_stats_summary(
+    project_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<ProjectStatsSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_project_stats_summary_blocking(project_path, start_date, end_date, stats_mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_project_stats_summary_blocking(
     project_path: String,
     start_date: Option<String>,
     end_date: Option<String>,
@@ -5590,6 +5660,20 @@ pub async fn get_session_comparison(
     end_date: Option<String>,
     stats_mode: Option<String>,
 ) -> Result<SessionComparison, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_session_comparison_blocking(session_id, project_path, start_date, end_date, stats_mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn get_session_comparison_blocking(
+    session_id: String,
+    project_path: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    stats_mode: Option<String>,
+) -> Result<SessionComparison, String> {
     let mode = parse_stats_mode(stats_mode);
     let provider = detect_project_provider(&project_path);
     if provider != StatsProvider::Claude {
@@ -5773,6 +5857,28 @@ pub async fn get_global_stats_summary(
     end_date: Option<String>,
     custom_claude_paths: Option<Vec<crate::commands::multi_provider::CustomClaudePathParam>>,
 ) -> Result<GlobalStatsSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_global_stats_summary_blocking(
+            claude_path,
+            active_providers,
+            stats_mode,
+            start_date,
+            end_date,
+            custom_claude_paths,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))
+}
+
+fn get_global_stats_summary_blocking(
+    claude_path: String,
+    active_providers: Option<Vec<String>>,
+    stats_mode: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    custom_claude_paths: Option<Vec<crate::commands::multi_provider::CustomClaudePathParam>>,
+) -> GlobalStatsSummary {
     let mode = parse_stats_mode(stats_mode);
     let providers_to_include = parse_active_stats_providers(active_providers);
     let s_limit = parse_date_limit(start_date, "global start_date");
@@ -6244,7 +6350,7 @@ pub async fn get_global_stats_summary(
         summary.date_range.days_span = (last - first).num_days() as u32;
     }
 
-    Ok(summary)
+    summary
 }
 
 #[cfg(test)]
@@ -7642,7 +7748,12 @@ mod tests {
 
     #[test]
     fn test_should_include_stats_message_skips_synthetic_antigravity_prompt() {
-        let synthetic_prompt = make_test_message(Some("antigravity"), "user", None);
+        let mut synthetic_prompt = make_test_message(Some("antigravity"), "user", None);
+        assert!(should_include_stats_message(
+            &synthetic_prompt,
+            StatsMode::BillingTotal
+        ));
+        synthetic_prompt.subtype = Some(providers::antigravity::USAGE_PROMPT.into());
         assert!(!should_include_stats_message(
             &synthetic_prompt,
             StatsMode::BillingTotal
@@ -8654,6 +8765,60 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn codex_session_stats_match_for_plain_and_compressed_rollouts() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", temp.path());
+        let body = concat!(
+            r#"{"timestamp":"2026-08-13T10:00:00Z","type":"session_meta","payload":{"id":"same","cwd":"/work/demo"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-08-13T10:00:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"response"}]}}"#,
+            "\n",
+            r#"{"timestamp":"2026-08-13T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":2}}}}"#,
+            "\n",
+        );
+        let unrelated = temp.path().join("sessions").join("rollout-unrelated.jsonl");
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::write(&unrelated, body.replace("/work/demo", "/elsewhere")).unwrap();
+        providers::codex::FULL_READS.lock().unwrap().clear();
+        providers::codex::STREAMED_READS.lock().unwrap().clear();
+        for (dir, name, bytes) in [
+            ("sessions", "rollout-active.jsonl", body.as_bytes().to_vec()),
+            (
+                "archived_sessions",
+                "rollout-old.jsonl.zst",
+                zstd::encode_all(body.as_bytes(), 1).unwrap(),
+            ),
+        ] {
+            let path = temp.path().join(dir).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let stats = get_session_token_stats(
+                path.to_string_lossy().into_owned(),
+                None,
+                None,
+                Some("billing_total".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stats.project_name, "demo");
+            assert_eq!(stats.message_count, 1);
+            assert_eq!(stats.total_tokens, 22);
+        }
+        for reads in [
+            &providers::codex::FULL_READS,
+            &providers::codex::STREAMED_READS,
+        ] {
+            assert!(reads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|path| path.file_name() != unrelated.file_name()));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_global_summary_keeps_same_named_codex_projects_separate() {
         let temp = TempDir::new().expect("temp dir");
         let codex_home = temp.path().join("codex");
@@ -9045,6 +9210,560 @@ mod tests {
             .find(|provider| provider.provider_id == "antigravity")
             .expect("antigravity provider row");
         assert_eq!(antigravity.projects, 2);
+    }
+
+    #[test]
+    #[serial]
+    fn global_provider_stats_pair_modes_and_recheck_file_and_range() {
+        let home = crate::test_utils::SandboxHome::new();
+        let root = home.path().join(".pi/agent/sessions/--work-bench--");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("2026-02-02T01-00-00-000Z_00112233-4455-4000-8000-000000000001.jsonl");
+        let body = |tokens: u32| {
+            let rows = [
+                json!({
+                    "type":"session", "version":3, "id":"s",
+                    "timestamp":"2026-02-02T01:00:00Z", "cwd":"/work/bench"
+                }),
+                json!({
+                    "type":"message", "id":"first", "timestamp":"2026-02-02T02:00:00Z",
+                    "message":{"role":"user","content":"First"}
+                }),
+                json!({
+                    "type":"model_usage", "id":"model", "timestamp":"2026-02-03T03:00:00Z",
+                    "usage":{"input":tokens,"output":20}, "model":"gpt-5"
+                }),
+            ];
+            rows.map(|row| row.to_string()).join("\n")
+        };
+        fs::write(&file, body(100)).unwrap();
+        let reads = || {
+            PROVIDER_STATS_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| Path::new(path) == file)
+                .count()
+        };
+        let before = reads();
+        let scan = |mode, start: Option<&DateTime<Utc>>| {
+            let (mut rows, _) =
+                collect_provider_global_file_stats(StatsProvider::Pi, mode, start, None);
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            (row.total_messages, row.total_tokens)
+        };
+        let bill = StatsMode::BillingTotal;
+        let chat = StatsMode::ConversationOnly;
+        let (first, second) = std::thread::scope(|s| {
+            let one = s.spawn(|| scan(bill, None));
+            let two = scan(chat, None);
+            (one.join().unwrap(), two)
+        });
+        assert_eq!(first, (2, 120));
+        assert_eq!(second, (1, 0));
+        assert_eq!(scan(chat, None), second);
+        let changed = file.with_extension("tmp");
+        fs::write(&changed, body(200)).unwrap();
+        fs::rename(&changed, &file).unwrap();
+        assert_eq!(scan(bill, None), (2, 220));
+        let start = "2026-02-03T00:00:00Z".parse().unwrap();
+        assert_eq!(scan(bill, Some(&start)), (1, 220));
+        assert_eq!(scan(chat, Some(&start)), (0, 0));
+        assert_eq!(reads() - before, 3);
+        fs::remove_file(&file).unwrap();
+        let (no_files, _) = collect_provider_global_file_stats(StatsProvider::Pi, bill, None, None);
+        assert!(no_files.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn global_provider_stats_follow_sqlite_wal_and_new_children() {
+        use providers::kilo::test_support::{
+            create_test_db, seed, seed_assistant_usage, seed_subagent_run,
+        };
+        let home = crate::test_utils::SandboxHome::new();
+        let db = home.path().join("kilo.db");
+        let _kilo = EnvVarGuard::set("KILO_DB", &db);
+        let conn = create_test_db(home.path());
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        seed(&conn);
+
+        let totals = |mode| {
+            let (mut rows, _) =
+                collect_provider_global_file_stats(StatsProvider::Kilo, mode, None, None);
+            assert_eq!(rows.len(), 1);
+            rows.pop().unwrap().total_tokens
+        };
+        let bill = StatsMode::BillingTotal;
+        let chat = StatsMode::ConversationOnly;
+        let db_size = fs::metadata(&db).unwrap().len();
+        assert_eq!(totals(bill), 0);
+        assert_eq!(totals(chat), 0);
+        seed_assistant_usage(&conn, 100, 50);
+        assert_eq!(totals(bill), 150);
+        assert_eq!(totals(chat), 150);
+        seed_subagent_run(&conn, "child", "ses_001", 7, 3);
+        assert_eq!(totals(bill), 160);
+        assert_eq!(totals(chat), 150);
+        seed_subagent_run(&conn, "grandchild", "child", 20, 10);
+        assert_eq!(totals(chat), 150);
+        assert_eq!(totals(bill), 190);
+        assert_eq!(fs::metadata(&db).unwrap().len(), db_size);
+        assert!(home.path().join("kilo.db-wal").is_file());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert_eq!(totals(bill), 190);
+    }
+
+    #[test]
+    #[serial]
+    fn global_provider_stats_recheck_qoder_subagents_even_if_the_parent_did_not_change() {
+        let home = crate::test_utils::SandboxHome::new();
+        let _cli = EnvVarGuard::set("QODER_CONFIG_DIR", home.path());
+        let _cn = EnvVarGuard::set("QODERCN_CONFIG_DIR", &home.path().join("cn"));
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &home.path().join("config"));
+        let project = home.path().join("projects/-Users-dev-work-qoder-demo");
+        fs::create_dir_all(&project).unwrap();
+        let id = "5a4669b0-9c94-4e9a-a6fb-c1967797bb56";
+        fs::write(
+            project.join(format!("{id}.jsonl")),
+            include_str!("../../tests/fixtures/qoder/cli-session-1.1.84.jsonl"),
+        )
+        .unwrap();
+        let sessions =
+            load_stats_sessions(StatsProvider::Qoder, "qoder:///Users/dev/work/qoder-demo")
+                .unwrap();
+        assert_eq!(sessions.len(), 1);
+        let totals = |mode, name: &str| {
+            let stats = provider_cache::session_stats(
+                StatsProvider::Qoder,
+                mode,
+                (None, None),
+                name,
+                "qoder:///work",
+                &sessions[0],
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.project_name, name);
+            stats.total_tokens
+        };
+        let bill = StatsMode::BillingTotal;
+        let chat = StatsMode::ConversationOnly;
+        let base = totals(bill, "First");
+        assert_eq!(totals(bill, "Renamed"), base);
+        let conversation = totals(chat, "Renamed");
+        let dir = project.join(id).join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("agent-a1b2c3.jsonl");
+        let write_child = |input| {
+            let message = json!({
+                "type": "assistant", "uuid": "sub-a1", "timestamp": "2026-11-07T08:56:30.000Z",
+                "agentId": "a1b2c3", "sessionId": id, "isSidechain": true,
+                "message": {
+                    "id":"msg-sub-a1", "type":"message", "role":"assistant", "model":"gfmodel",
+                    "content":[{"type":"text", "text":"answer"}],
+                    "usage":{"input_tokens":input,"output_tokens":20}
+                }
+            });
+            fs::write(&child, message.to_string()).unwrap();
+        };
+        write_child(100);
+        assert_eq!(totals(bill, "Renamed"), base + 120);
+        assert_eq!(totals(chat, "Renamed"), conversation);
+        write_child(200);
+        assert_eq!(totals(bill, "Renamed"), base + 220);
+        fs::remove_file(&child).unwrap();
+        assert_eq!(totals(bill, "Renamed"), base);
+    }
+
+    fn rollout_stats_reads(filename: &str) -> usize {
+        providers::codex::FULL_READS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with(Path::new(filename)))
+            .count()
+    }
+
+    fn rollout_stats_body(cwd: &str, tokens: u32) -> String {
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"a","cwd":cwd}}),
+            json!({"type":"session_meta","payload":{"id":"fork","cwd":"/other"}}),
+            json!({"type":"turn_context","payload":{"cwd":"/other","model":"gpt-5"}}),
+            json!({"timestamp":"2026-02-02T00:00:02Z","type":"response_item","payload":{
+                "id":"item-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"sample"}]}}),
+            json!({"timestamp":"2026-02-02T00:00:02Z","type":"event_msg","payload":{
+                "type":"token_count","info":{"total_token_usage":{"input_tokens":tokens,"output_tokens":10}}}}),
+            json!({"timestamp":"2026-02-03T00:00:02Z","type":"compacted","payload":{}}),
+        ];
+        rows.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    #[serial]
+    fn global_rollout_stats_share_the_decode_but_keep_modes_and_date_ranges_separate() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let _interpreter = EnvVarGuard::set("INTERPRETER_HOME", dir.path());
+        let folder = dir.path().join("archived_sessions");
+        fs::create_dir(&folder).unwrap();
+        let name = "rollout-both-stat-modes.jsonl.zst";
+        let bytes = zstd::encode_all(rollout_stats_body("/primary", 120).as_bytes(), 1).unwrap();
+        fs::write(folder.join(name), bytes).unwrap();
+        let before = rollout_stats_reads(name);
+        let prefix_reads = || {
+            providers::codex::STREAMED_READS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.ends_with(Path::new(name)))
+                .count()
+        };
+        let prior_prefix_reads = prefix_reads();
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            let tag = stats_provider_id(provider);
+            let stats = |mode, start: Option<&DateTime<Utc>>| {
+                let (mut rows, projects) =
+                    collect_provider_global_file_stats(provider, mode, start, None);
+                assert_eq!(projects, HashSet::from([format!("{tag}:{tag}:///primary")]));
+                assert_eq!(rows.len(), 1);
+                let row = rows.pop().unwrap();
+                assert_eq!(row.provider, provider);
+                assert_eq!(row.project_name, format!("primary [{tag}]"));
+                assert_eq!(row.project_path, format!("{tag}:///primary"));
+                (row.total_messages, row.total_tokens)
+            };
+            let (billing, convo) = std::thread::scope(|s| {
+                let bill = s.spawn(|| stats(StatsMode::BillingTotal, None));
+                let other = stats(StatsMode::ConversationOnly, None);
+                (bill.join().unwrap(), other)
+            });
+            assert_eq!(billing, (2, 130));
+            assert_eq!(convo, (1, 130));
+            assert_eq!(stats(StatsMode::BillingTotal, None), billing);
+            let cutoff = "2026-02-03T00:00:00Z".parse().unwrap();
+            assert_eq!(stats(StatsMode::ConversationOnly, Some(&cutoff)), (0, 0));
+            assert_eq!(stats(StatsMode::BillingTotal, Some(&cutoff)), (1, 0));
+        }
+        // One decode per provider and exact date range, even for concurrent modes.
+        assert_eq!(rollout_stats_reads(name) - before, 4);
+        assert_eq!(
+            prefix_reads() - prior_prefix_reads,
+            0,
+            "do not reopen the snapshot for its owner"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn global_rollout_stats_revalidate_each_file_and_honor_plain_shadowing() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let folder = dir.path().join("sessions");
+        fs::create_dir(&folder).unwrap();
+        let name = "rollout-stats-edits.jsonl";
+        let other = "rollout-stats-unchanged.jsonl";
+        let file = folder.join(name);
+        fs::write(&file, rollout_stats_body("/a", 100)).unwrap();
+        fs::write(folder.join(other), rollout_stats_body("/b", 200)).unwrap();
+        let compressed = folder.join("rollout-stats-edits.jsonl.zst");
+        fs::write(
+            &compressed,
+            zstd::encode_all(rollout_stats_body("/c", 300).as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let rows = || {
+            let (stats, _) = collect_provider_global_file_stats(
+                StatsProvider::Codex,
+                StatsMode::BillingTotal,
+                None,
+                None,
+            );
+            let mut pairs: Vec<_> = stats
+                .into_iter()
+                .map(|s| (s.project_path, s.total_tokens))
+                .collect();
+            pairs.sort();
+            pairs
+        };
+        let pair = |p: &str, n| (format!("codex:///{p}"), n);
+        let before = rollout_stats_reads(other);
+        assert_eq!(rows(), vec![pair("a", 110), pair("b", 210)]);
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, rollout_stats_body("/d", 400)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("d", 410)]);
+        let replacement = folder.join("replacement");
+        fs::write(&replacement, rollout_stats_body("/e", 500)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(replacement, &file).unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("e", 510)]);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("c", 310)]);
+        fs::write(&compressed, "bad zstd").unwrap();
+        assert_eq!(rows(), vec![pair("b", 210)]);
+        fs::write(
+            &compressed,
+            zstd::encode_all(rollout_stats_body("/f", 600).as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows(), vec![pair("b", 210), pair("f", 610)]);
+        assert_eq!(rollout_stats_reads(other) - before, 1);
+    }
+
+    #[test]
+    #[serial]
+    fn global_rollout_stats_follow_the_sidebar_for_forks_and_missing_headers() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let root = dir.path().join("sessions");
+        fs::create_dir(&root).unwrap();
+        let turn = |cwd: &str| json!({"type":"turn_context","payload":{"cwd":cwd}});
+        let meta = |cwd: &str| json!({"type":"session_meta","payload":{"cwd":cwd}});
+        let missing = json!({"type":"session_meta","payload":{"id":"missing"}});
+        let mut expected = Vec::new();
+        for (i, records) in [
+            vec![turn("/a"), turn("/b")],
+            vec![],
+            vec![meta("/a"), meta("/b"), turn("/c")],
+            vec![missing.clone(), turn("/c")],
+            vec![missing.clone(), meta("/d"), meta("/e"), turn("/d")],
+            vec![missing.clone(), meta("/e")],
+            // The prefix lookup would use /b, but read_session_info would
+            // choose /a. This damaged fork must not move into either project.
+            vec![missing, meta("/b"), turn("/a")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = root.join(format!("rollout-ownership-{i}.jsonl"));
+            let mut text = String::new();
+            for value in records {
+                text.push_str(&value.to_string());
+                text.push('\n');
+            }
+            text.push_str(r#"{"timestamp":"2026-02-02T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#);
+            fs::write(file, text).unwrap();
+        }
+        for project in providers::codex::scan_projects().unwrap() {
+            for _ in providers::codex::load_sessions(&project.path, false).unwrap() {
+                expected.push(project.path.clone());
+            }
+        }
+        expected.sort();
+        assert_eq!(
+            expected,
+            [
+                "codex:///a",
+                "codex:///b",
+                "codex:///c",
+                "codex:///d",
+                "codex://unknown"
+            ]
+        );
+        let (stats, _) = collect_provider_global_file_stats(
+            StatsProvider::Codex,
+            StatsMode::BillingTotal,
+            None,
+            None,
+        );
+        let mut actual: Vec<_> = stats.into_iter().map(|s| s.project_path).collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn global_rollout_stats_skip_linked_children_after_warming_the_cache() {
+        use std::os::unix::fs::symlink;
+
+        let _home = crate::test_utils::SandboxHome::new();
+        let dir = TempDir::new().unwrap();
+        let _codex = EnvVarGuard::set("CODEX_HOME", dir.path());
+        let _oi = EnvVarGuard::set("INTERPRETER_HOME", dir.path());
+        let base = dir.path().join("sessions");
+        let folder = base.join("2026");
+        let outside = dir.path().join("unrelated");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let name = "rollout-replaced-by-link.jsonl";
+        fs::write(folder.join(name), rollout_stats_body("/local", 100)).unwrap();
+        fs::write(outside.join(name), rollout_stats_body("/wrong", 400)).unwrap();
+        let count = |provider| {
+            collect_provider_global_file_stats(provider, StatsMode::BillingTotal, None, None)
+                .0
+                .into_iter()
+                .map(|s| s.total_tokens)
+                .sum::<u64>()
+        };
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            assert_eq!(count(provider), 110);
+        }
+        fs::remove_file(folder.join(name)).unwrap();
+        symlink(outside.join(name), folder.join(name)).unwrap();
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            assert_eq!(count(provider), 0);
+        }
+        fs::remove_file(folder.join(name)).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        symlink(&outside, &folder).unwrap();
+        for provider in [StatsProvider::Codex, StatsProvider::OpenInterpreter] {
+            assert_eq!(count(provider), 0);
+        }
+    }
+
+    #[test]
+    fn global_rollout_stats_match_full_messages_without_keeping_transcripts() {
+        let dir = TempDir::new().unwrap();
+        let text = "log line ".repeat(32_768);
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"thread","cwd":"/test"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-5","cwd":"/test"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"instructions"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text},{"type":"input_image","image_url":text}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"Skill","call_id":"use","arguments":{"skill":"review"}}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"use","output":text}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"Agent","call_id":"use","input":{"subagent_type":"worker"}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"use","output":text}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"orphan","output":text}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"command","arguments":{"cmd":text}}}),
+            json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":text}]}}),
+            json!({"type":"compacted","payload":{}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"output_tokens":60}}}}),
+        ];
+        let path = dir.path().join("rollout-projection.jsonl.zst");
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        for (i, mut row) in rows.into_iter().enumerate() {
+            row["timestamp"] = json!(format!("2026-02-02T00:00:{i:02}Z"));
+            writeln!(encoder, "{row}").unwrap();
+        }
+        fs::write(&path, encoder.finish().unwrap()).unwrap();
+        let full = providers::codex::parse_rollout_file(&path).unwrap();
+        let source = session_files::HistorySnapshot::open(path, false).unwrap();
+        let (cwd, compact) = providers::codex::parse_rollout_stats(&source).unwrap();
+        assert_eq!(cwd.as_deref(), Some("/test"));
+        assert_eq!(compact.len(), full.len());
+        for (row, expected) in compact.iter().zip(&full) {
+            assert_eq!(row.uuid, expected.uuid);
+            assert_eq!(row.message_type, expected.message_type);
+            assert_eq!(row.timestamp, expected.timestamp);
+            assert_eq!(row.model, expected.model);
+            assert_eq!(row.session_id, expected.session_id);
+        }
+        for mode in [StatsMode::BillingTotal, StatsMode::ConversationOnly] {
+            let totals = |messages: &[ClaudeMessage]| {
+                build_global_session_file_stats_from_messages(
+                    StatsProvider::Codex,
+                    "test".into(),
+                    "codex:///test".into(),
+                    messages,
+                    mode,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let expected = totals(&full);
+            let actual = totals(&compact);
+            assert!(expected.total_tokens > 0 && !expected.tool_usage.is_empty());
+            assert!(expected.skill_usage.contains_key("review"));
+            assert!(expected.subagent_usage.contains_key("worker"));
+            assert_eq!(actual.total_messages, expected.total_messages);
+            assert_eq!(actual.total_tokens, expected.total_tokens);
+            assert_eq!(
+                json!(actual.token_distribution),
+                json!(expected.token_distribution)
+            );
+            assert_eq!(json!(actual.daily_stats), json!(expected.daily_stats));
+            assert_eq!(actual.activity_data, expected.activity_data);
+            assert_eq!(actual.model_usage, expected.model_usage);
+            assert_eq!(actual.tool_usage, expected.tool_usage);
+            assert_eq!(actual.skill_usage, expected.skill_usage);
+            assert_eq!(actual.subagent_usage, expected.subagent_usage);
+            assert_eq!(
+                actual.session_duration_minutes,
+                expected.session_duration_minutes
+            );
+        }
+        assert!(serde_json::to_vec(&full).unwrap().len() > 1_000_000);
+        assert!(serde_json::to_vec(&compact).unwrap().len() < 32_768);
+    }
+
+    /// Global stats used to rescan and reopen every Codex rollout once per
+    /// Codex project. The two stats modes share one decode per rollout.
+    #[test]
+    #[serial]
+    fn test_global_codex_stats_do_not_reread_rollouts_per_project() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let sessions_dir = temp_dir.path().join("sessions/2026/07/09");
+        fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+        let names: Vec<String> = (0..4)
+            .map(|index| {
+                let meta = format!(
+                    r#"{{"timestamp":"2026-07-09T10:00:00Z","type":"session_meta","payload":{{"id":"sess-{index}","cwd":"/tmp/proj-{index}"}}}}"#
+                );
+                let message = r#"{"timestamp":"2026-07-09T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+                let name = format!(
+                    "rollout-2026-07-09T10-00-00-019cf000-000{index}-7000-8000-f986e7b4c56a.jsonl.zst"
+                );
+                let body = format!("{meta}\n{message}\n");
+                let bytes = zstd::encode_all(body.as_bytes(), 3).expect("zstd encode");
+                fs::write(sessions_dir.join(&name), bytes).expect("write rollout");
+                name
+            })
+            .collect();
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", temp_dir.path());
+        providers::codex::FULL_READS.lock().unwrap().clear();
+        providers::codex::STREAMED_READS.lock().unwrap().clear();
+
+        let (stats, project_keys) = collect_provider_global_file_stats(
+            StatsProvider::Codex,
+            StatsMode::BillingTotal,
+            None,
+            None,
+        );
+
+        assert_eq!(project_keys.len(), 4);
+        assert_eq!(stats.len(), 4);
+        assert_eq!(stats.iter().map(|s| s.total_messages).sum::<u32>(), 4);
+        let full = providers::codex::FULL_READS.lock().unwrap();
+        let streamed = providers::codex::STREAMED_READS.lock().unwrap();
+        for name in &names {
+            let count = |reads: &[std::path::PathBuf]| {
+                reads
+                    .iter()
+                    .filter(|path| path.ends_with(Path::new(name)))
+                    .count()
+            };
+            assert_eq!(count(&full), 1, "whole reads of {name}");
+            // At most one prefix lookup for agreement with the sidebar.
+            let streams = count(&streamed);
+            assert!(streams <= 1, "{streams} streaming reads of {name}");
+        }
     }
 
     /// Kilo Code is wired into per-project/session stats but was missing from

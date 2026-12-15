@@ -249,20 +249,18 @@ fn run_with_timeout(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn decode_utf16le(bytes: &[u8]) -> Result<String, String> {
     let bytes = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         &bytes[2..]
     } else {
         bytes
     };
-    if bytes.len() % 2 != 0 {
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    if !tail.is_empty() {
         return Err("Odd byte count for UTF-16LE".to_string());
     }
-    let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect();
+    let u16s: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     String::from_utf16(&u16s)
         .map(|s| s.replace('\0', ""))
         .map_err(|e| format!("UTF-16LE decode error: {e}"))
@@ -283,6 +281,19 @@ pub fn resolve_wsl_provider_path(distro: &str, linux_path: &Path) -> Option<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_wsl_utf16_paths_and_rejects_truncated_output() {
+        let path = "/home/로그/💬";
+        let bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_utf16le(&bytes).unwrap(), path);
+        let mut bom = vec![0xff, 0xfe];
+        bom.extend(&bytes);
+        bom.extend([0, 0]);
+        assert_eq!(decode_utf16le(&bom).unwrap(), path);
+        assert!(decode_utf16le(&bytes[1..]).is_err());
+        assert!(decode_utf16le(&[0x00, 0xd8]).is_err());
+    }
 
     #[test]
     fn build_unc_path_converts_linux_path() {

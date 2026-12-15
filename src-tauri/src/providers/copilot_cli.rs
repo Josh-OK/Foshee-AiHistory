@@ -31,6 +31,8 @@
 //! Projects are virtual groupings keyed by `cwd`, mirroring the Codex
 //! provider (`copilot-cli://<cwd>`).
 
+use super::search_hits::{by_instant, RankedHits};
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -42,8 +44,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
 use walkdir::WalkDir;
 
 /// Public provider id stamped on every project/session/message regardless of
@@ -54,7 +54,7 @@ const PROVIDER_ID: &str = "copilot";
 /// Differentiates sessions that share `~/.copilot/session-state/` between the
 /// terminal Copilot CLI (`github/cli`) and the Copilot Desktop app
 /// (`github/autopilot`). Recorded in `<sessionDir>/workspace.yaml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClientKind {
     /// Terminal Copilot CLI, or legacy session with no `workspace.yaml`.
     Cli,
@@ -263,7 +263,7 @@ fn project_name_for_cwd(cwd: &str) -> String {
         .unwrap_or_else(|| cwd.to_string())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SessionInfo {
     session_id: String,
     cwd: Option<String>,
@@ -286,12 +286,6 @@ struct SessionInfo {
 struct WorkspaceMetadata {
     client_name: Option<String>,
     name: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SessionInfoCacheFreshness {
-    events_mtime: SystemTime,
-    workspace_mtime: Option<SystemTime>,
 }
 
 /// Parse a flat key:value YAML file. Quoted values are unquoted; we intentionally
@@ -518,8 +512,7 @@ pub(crate) fn load_sessions_reporting(
 
     let entries: Vec<PathBuf> = session_event_logs(&root, report);
 
-    // Parallel cached extraction. After the first scan most calls hit the
-    // mtime cache and return instantly.
+    // Reuse the summaries from project discovery for unchanged sessions.
     let mut sessions: Vec<ClaudeSession> = entries
         .par_iter()
         .filter_map(|path| report.read(path, extract_session_info_cached(path)))
@@ -593,10 +586,7 @@ fn is_shown_prompt(data: &Value, in_sub_agent: bool) -> bool {
     }
 }
 
-/// Stream messages out of `events.jsonl`: the main conversation, or with a
-/// `#agent=<agentId>` suffix one sub-agent run.
-#[allow(unsafe_code)] // Required for mmap performance optimization
-pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+fn message_location(session_path: &str) -> Result<(PathBuf, Option<&str>), String> {
     let (events_path, agent) = split_agent_path(session_path);
     let path = Path::new(events_path);
     if !path.exists() {
@@ -604,7 +594,20 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     }
     let canonical = validate_session_path(path, events_path)
         .or_else(|_| validate_wsl_session_path(path, events_path))?;
+    Ok((canonical, agent))
+}
 
+pub(super) fn message_source(session_path: &str) -> Option<super::message_source::Version> {
+    let (events, _) = message_location(session_path).ok()?;
+    let metadata = workspace_metadata_path(&events)?;
+    super::message_source::Version::file(events)?.optional(metadata)
+}
+
+/// Stream messages out of `events.jsonl`: the main conversation, or with a
+/// `#agent=<agentId>` suffix one sub-agent run.
+#[allow(unsafe_code)] // Required for mmap performance optimization
+pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+    let (canonical, agent) = message_location(session_path)?;
     let client = classify_client(&read_workspace_metadata(&canonical));
 
     let file = File::open(&canonical).map_err(|e| e.to_string())?;
@@ -855,13 +858,26 @@ fn search_filtered(
     limit: usize,
     client: ClientKind,
 ) -> Result<Vec<ClaudeMessage>, String> {
+    let filters = SearchFilters::unrestricted();
+    let mut hits = RankedHits::new(limit, &filters, by_instant);
+    search_into(base_path, project_base, query, client, &mut hits, &|_| {});
+    Ok(hits.into_candidates())
+}
+
+pub(super) fn search_into(
+    base_path: &str,
+    project_base: Option<&str>,
+    query: &str,
+    client: ClientKind,
+    results: &mut RankedHits<'_>,
+    tag: &dyn Fn(&mut ClaudeMessage),
+) {
     let root = get_session_root_from_base(base_path);
     if !root.is_dir() {
-        return Ok(Vec::new());
+        return;
     }
 
     let query_lower = query.to_lowercase();
-    let mut results = Vec::new();
 
     for entry in WalkDir::new(&root)
         .follow_links(false)
@@ -882,8 +898,8 @@ fn search_filtered(
             // "unknown" fallback the scan groups by.
             let mut project: Option<(String, String)> = None;
             for mut msg in messages {
-                if results.len() >= limit {
-                    return Ok(results);
+                if results.source_full() {
+                    return;
                 }
                 if let Some(content) = &msg.content {
                     if search_json_value_case_insensitive(content, &query_lower) {
@@ -899,77 +915,45 @@ fn search_filtered(
                         });
                         msg.project_name = Some(name.clone());
                         msg.project_path = Some(path.clone());
+                        tag(&mut msg);
                         results.push(msg);
                     }
                 }
             }
         }
     }
-
-    Ok(results)
 }
 
 // ============================================================================
 // Internal helpers
 // ============================================================================
 
-/// Process-wide cache of parsed session metadata, keyed by absolute events.jsonl
-/// path with the event log and workspace.yaml mtimes as freshness markers. Both
-/// `scan_projects` and `load_sessions` walk every session under
-/// `~/.copilot/session-state/` (the CLI doesn't physically group sessions by
-/// cwd), so without this cache we'd reparse the entire JSONL stream on every
-/// project click and on every stats recalculation. Cache entries are
-/// O(`num_sessions`); a single `SessionInfo` is ~200 bytes, so even 10k sessions
-/// stays well under 5 MB.
-static SESSION_INFO_CACHE: LazyLock<
-    Mutex<HashMap<PathBuf, (SessionInfoCacheFreshness, SessionInfo)>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Cached version of [`extract_session_info`]. Looks up `events_path` in the
-/// process-wide cache; on miss or stale mtime, parses and stores. The lock is
-/// held only for the lookup/insert, never across the parse, so concurrent
-/// workers can parse different files in parallel.
+/// The optional workspace file can change the title and even the client
+/// that owns a session without changing the event log.
 fn extract_session_info_cached(events_path: &Path) -> Result<SessionInfo, String> {
-    let freshness = session_info_cache_freshness(events_path);
-
-    if let Some(freshness) = freshness {
-        if let Some(cached) = SESSION_INFO_CACHE
-            .lock()
-            .ok()
-            .and_then(|map| map.get(events_path).cloned())
-        {
-            if cached.0 == freshness {
-                return Ok(cached.1);
-            }
-        }
-    }
-
-    let info = extract_session_info(events_path)?;
-    if let Some(freshness) = freshness {
-        if let Ok(mut map) = SESSION_INFO_CACHE.lock() {
-            map.insert(events_path.to_path_buf(), (freshness, info.clone()));
-        }
-    }
-    Ok(info)
-}
-
-fn session_info_cache_freshness(events_path: &Path) -> Option<SessionInfoCacheFreshness> {
-    let events_mtime = std::fs::metadata(events_path)
-        .and_then(|m| m.modified())
-        .ok()?;
-    let workspace_mtime = workspace_metadata_path(events_path)
-        .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
-    Some(SessionInfoCacheFreshness {
-        events_mtime,
-        workspace_mtime,
-    })
+    super::summary_cache::try_read_with_fallback(
+        PROVIDER_ID,
+        events_path,
+        || {
+            super::message_source::Version::file(events_path)?
+                .optional(workspace_metadata_path(events_path)?)
+        },
+        || extract_session_info(events_path),
+        // Preserve the existing listing on a permission-only change.
+        // Stats must try to open the file and report an error, not zero use.
+        |error, old, current| {
+            error.kind() == std::io::ErrorKind::PermissionDenied
+                && old.same_file_and_sidecars(current)
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[allow(unsafe_code)] // mmap is needed for performance over large event logs
-fn extract_session_info(events_path: &Path) -> Result<SessionInfo, String> {
-    let file = File::open(events_path).map_err(|e| e.to_string())?;
+fn extract_session_info(events_path: &Path) -> std::io::Result<SessionInfo> {
+    let file = File::open(events_path)?;
     // SAFETY: file is opened read-only and only read via the mapping.
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let mmap = unsafe { Mmap::map(&file) }?;
     let ranges = find_line_ranges(&mmap);
 
     let mut session_id = String::new();
@@ -2042,6 +2026,28 @@ mod tests {
         let before = extract_session_info_cached(&events).unwrap();
         assert_eq!(before.client_kind, ClientKind::Cli);
         assert_eq!(before.summary.as_deref(), Some("hi"));
+
+        let timestamp = fs::metadata(&events).unwrap().modified().unwrap();
+        let replacement = session_dir.join("new-events");
+        fs::write(
+            &replacement,
+            format!("{payload}\n{user}\n").replace("\"hi\"", "\"ok\""),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        fs::rename(&replacement, &events).unwrap();
+        assert_eq!(
+            extract_session_info_cached(&events)
+                .unwrap()
+                .summary
+                .as_deref(),
+            Some("ok")
+        );
 
         fs::write(
             session_dir.join("workspace.yaml"),

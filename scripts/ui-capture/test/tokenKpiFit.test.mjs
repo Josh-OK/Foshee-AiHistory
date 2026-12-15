@@ -167,6 +167,9 @@ describe.skipIf(!ENABLED)("token KPI containment in real WebKit", () => {
       // cannot dismiss the tooltip while the target gains focus.
       const input = session.page.getByRole("button", { name: `${session.t("analytics.inputTokens")}: 999,900`, exact: true });
       await input.scrollIntoViewIfNeeded();
+      // WebKit can deliver the scroll event after the next Tab, dismissing
+      // the newly opened tooltip. Let the real scroll finish before focus.
+      await settle(session, { label: "KPI scroll before keyboard focus" });
       expect(await keyboardFocus(session.page, input)).toBe(true);
       const tooltip = session.page.getByRole("tooltip");
       await tooltip.waitFor({ state: "visible" });

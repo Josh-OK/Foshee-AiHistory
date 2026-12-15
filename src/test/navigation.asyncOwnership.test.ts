@@ -31,6 +31,9 @@ vi.mock("react-i18next", async (importOriginal) => {
 });
 
 import { toast } from "sonner";
+import { clearSearchIndex } from "@/utils/searchIndex";
+import { occurrenceAt, occurrenceCount, type SessionSearchHit } from "@/utils/sessionMatches";
+import { PROVIDER_IDS } from "@/utils/providers";
 import { useAppStore } from "@/store/useAppStore";
 import { useAnalyticsNavigation } from "@/hooks/analytics/useAnalyticsNavigation";
 
@@ -226,14 +229,348 @@ describe("spinners are cleared by the request that raised them (R2)", () => {
 
   it("an in-session search abandoned by a session switch does not strand its spinner", async () => {
     await state().navigate({ project: A, session: A1 });
-    const full = gate<ClaudeMessage[]>();
-    overrides.load_provider_messages = () => full.promise;
+    const hits = gate<SessionSearchHit[]>();
+    overrides.search_session_messages = () => hits.promise;
     const searching = state().setSessionSearchQuery("loaded");
     expect(state().sessionSearch.isSearching).toBe(true);
     await state().navigate({ session: A2 });
-    full.resolve([message("loaded")]);
+    hits.resolve([{ messageUuid: "loaded", messageIndex: 1, matchCount: 1 }]);
     await searching;
     expect(state().sessionSearch.isSearching).toBe(false);
+    expect(state().sessionSearch.matches).toEqual([]);
+  });
+});
+
+describe("in-session search over paged transcripts", () => {
+  // Model a complete 200-row window with two records outside the page.
+  const tail = (): MessagePage => ({
+    messages: Array.from({ length: 200 }, (_, i) => message(`entry-${i + 2}`)),
+    total_count: 202,
+    has_more: true,
+    next_offset: 200,
+  });
+
+  it("updates a live find without navigating away from the new tail, even when the old search missed", async () => {
+    overrides.load_provider_messages_paginated = tail;
+    await state().navigate({ project: A, session: A1 });
+    overrides.search_session_messages = () => [];
+    await state().setSessionSearchQuery("arrived");
+    expect(state().sessionSearch.matches).toHaveLength(0);
+
+    overrides.load_provider_messages_paginated = () => ({
+      ...tail(), messages: [...tail().messages.slice(1), message("arrived")], total_count: 203,
+    });
+    overrides.search_session_messages = () => [
+      { messageUuid: "arrived", messageIndex: 202, matchCount: 1 },
+    ];
+    await state().reloadCurrent("watcher");
+    await vi.waitFor(() => expect(state().sessionSearch.matches).toHaveLength(1));
+    expect(state().sessionSearch).toMatchObject({
+      currentMatchIndex: 0, preserveScroll: true, isSearching: false,
+    });
+    expect(state().messages).toHaveLength(200);
+    expect(state().messages.at(-1)?.uuid).toBe("arrived");
+    state().goToNextMatch();
+    expect(state().sessionSearch.preserveScroll).toBeFalsy();
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "load_provider_messages")).toBe(false);
+  });
+
+  it("keeps the selected occurrence across new hits and edits outside the visible page", async () => {
+    overrides.load_provider_messages_paginated = tail;
+    await state().navigate({ project: A, session: A1 });
+    const hits = [{ messageUuid: "old", messageIndex: 0, matchCount: 3 }];
+    overrides.search_session_messages = () => hits;
+    await state().setSessionSearchQuery("a");
+    state().goToNextMatch();
+    hits.unshift({ messageUuid: "middle", messageIndex: 1, matchCount: 12 });
+    await state().reloadCurrent("watcher");
+    await vi.waitFor(() => expect(state().sessionSearch.currentMatchIndex).toBe(13));
+    const updated = state().sessionSearch;
+    expect(occurrenceAt(updated.matches, updated.currentMatchIndex))
+      .toMatchObject({ messageUuid: "old", matchIndex: 1 });
+    expect(updated.preserveScroll).toBe(true);
+    state().goToPrevMatch();
+    expect(state().sessionSearch.preserveScroll).toBeFalsy();
+
+    hits.splice(1);
+    await state().reloadCurrent("watcher");
+    await vi.waitFor(() => expect(state().sessionSearch.currentMatchIndex).toBe(0));
+    expect(state().sessionSearch.preserveScroll).toBe(true);
+    state().goToMatchIndex(2);
+    expect(state().sessionSearch.preserveScroll).toBeFalsy();
+    hits.length = 0;
+    await state().reloadCurrent("watcher");
+    await vi.waitFor(() => expect(state().sessionSearch.matches).toHaveLength(0));
+    expect(state().sessionSearch.currentMatchIndex).toBe(-1);
+  });
+
+  it("updates a fully loaded session locally when watching and ignores an unchanged idle page", async () => {
+    const rows = [message("loaded")];
+    overrides.load_provider_messages_paginated = () => ({
+      messages: [...rows], total_count: rows.length, has_more: false, next_offset: rows.length,
+    });
+    await state().navigate({ project: A, session: A1 });
+    await state().setSessionSearchQuery("added");
+    const previous = state().sessionSearch;
+    await state().reloadCurrent("watcher");
+    expect(state().sessionSearch).toBe(previous);
+    rows.push(message("added"));
+    await state().reloadCurrent("watcher");
+    await vi.waitFor(() => expect(state().sessionSearch.matches).toHaveLength(1));
+    expect(state().sessionSearch).toMatchObject({ preserveScroll: true, isSearching: false });
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "search_session_messages" || cmd === "load_provider_messages")).toBe(false);
+  });
+
+  it("retains an in-flight worker and its index when a full transcript is unchanged", async () => {
+    const rows = Array.from({ length: 201 }, (_, index) => message("row-" + index));
+    overrides.load_provider_messages_paginated = () => ({
+      messages: [...rows], total_count: rows.length, has_more: false, next_offset: rows.length,
+    });
+    const worker = {
+      postMessage: vi.fn(),
+      terminate: vi.fn(),
+      onmessage: null as null | ((event: { data: unknown }) => void),
+    };
+    vi.stubGlobal("Worker", class {
+      constructor() { return worker; }
+    });
+    try {
+      await state().navigate({ project: A, session: A1 });
+      const searching = state().setSessionSearchQuery("row-200");
+      await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledOnce());
+      expect(worker.postMessage.mock.calls[0]?.[0]?.type).toBe("build");
+      await state().reloadCurrent("watcher");
+      expect(worker.terminate).not.toHaveBeenCalled();
+      worker.onmessage!({ data: { type: "build-complete", count: rows.length } });
+      const request = worker.postMessage.mock.calls.at(-1)![0];
+      expect(request.query).toBe("row-200");
+      const results = [{ messageUuid: "row-200", messageIndex: 200, matchCount: 1 }];
+      worker.onmessage!({ data: { type: "search-result", id: request.id, results } });
+      await searching;
+      expect(state().sessionSearch.matches[0]?.messageUuid).toBe("row-200");
+      await state().reloadCurrent("watcher");
+      expect(worker.terminate).not.toHaveBeenCalled();
+      expect(worker.postMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      clearSearchIndex();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a live update cannot replace a newer query or restore a cleared search", async () => {
+    overrides.load_provider_messages_paginated = tail;
+    await state().navigate({ project: A, session: A1 });
+    overrides.search_session_messages = () => [];
+    await state().setSessionSearchQuery("first");
+    const late = gate<SessionSearchHit[]>();
+    const queued = vi.fn(() => late.promise);
+    overrides.search_session_messages = queued;
+    await state().reloadCurrent("watcher");
+    expect(queued).toHaveBeenCalledOnce();
+    expect(state().sessionSearch.isSearching).toBe(false);
+    overrides.search_session_messages = () => [];
+    const replacing = state().setSessionSearchQuery("replacement");
+    late.resolve([{ messageUuid: "old", messageIndex: 0, matchCount: 1 }]);
+    await replacing;
+    expect(state().sessionSearch).toMatchObject({
+      query: "replacement", isSearching: false, matches: [],
+    });
+    const dropped = gate<SessionSearchHit[]>();
+    overrides.search_session_messages = () => dropped.promise;
+    await state().reloadCurrent("watcher");
+    state().clearSessionSearch();
+    dropped.resolve([{ messageUuid: "old", messageIndex: 0, matchCount: 1 }]);
+    await dropped.promise;
+    await Promise.resolve();
+    expect(state().sessionSearch).toMatchObject({ query: "", matches: [], isSearching: false });
+  });
+
+  it("finishes an explicit search with the newer page if the watcher wins the race", async () => {
+    overrides.load_provider_messages_paginated = tail;
+    await state().navigate({ project: A, session: A1 });
+    const old = gate<SessionSearchHit[]>();
+    overrides.search_session_messages = () => old.promise;
+    const searching = state().setSessionSearchQuery("new");
+    overrides.search_session_messages = () => [
+      { messageUuid: "new", messageIndex: 201, matchCount: 1 },
+    ];
+    await state().reloadCurrent("watcher");
+    expect(state().sessionSearch.isSearching).toBe(true);
+    old.resolve([]);
+    await searching;
+    await vi.waitFor(() => expect(state().sessionSearch.matches[0]?.messageUuid).toBe("new"));
+    expect(state().sessionSearch.isSearching).toBe(false);
+    expect(state().sessionSearch.preserveScroll).toBeFalsy();
+  });
+
+  it("honors an explicit result selection made during a live recount", async () => {
+    overrides.load_provider_messages_paginated = tail;
+    await state().navigate({ project: A, session: A1 });
+    const hits = [{ messageUuid: "old", messageIndex: 0, matchCount: 2 }];
+    overrides.search_session_messages = () => hits;
+    await state().setSessionSearchQuery("a");
+    const late = gate<SessionSearchHit[]>();
+    overrides.search_session_messages = () => late.promise;
+    await state().reloadCurrent("watcher");
+    state().goToNextMatch();
+    late.resolve([{ messageUuid: "added", messageIndex: 201, matchCount: 3 }, ...hits]);
+    await vi.waitFor(() => expect(state().sessionSearch.currentMatchIndex).toBe(4));
+    expect(state().sessionSearch.preserveScroll).toBeFalsy();
+  });
+
+  it("keeps one group per message while navigating individual occurrences, including wraparound", async () => {
+    await state().navigate({ project: A, session: A1 });
+    const window = state().messages;
+    const hits: SessionSearchHit[] = [
+      { messageUuid: "loaded", messageIndex: 1, matchCount: 1_000_000 },
+      { messageUuid: "old", messageIndex: 0, matchCount: 2 },
+    ];
+    overrides.search_session_messages = () => hits;
+    await state().setSessionSearchQuery("a");
+    const { matches } = state().sessionSearch;
+    expect(matches).toHaveLength(2);
+    expect(occurrenceCount(matches)).toBe(1_000_002);
+    const current = () => occurrenceAt(matches, state().sessionSearch.currentMatchIndex);
+    expect(current()).toMatchObject({ messageUuid: "loaded", matchIndex: 999_999 });
+    state().goToNextMatch();
+    expect(current()?.matchIndex).toBe(999_998);
+    state().goToMatchIndex(1_000_000);
+    expect(current()).toMatchObject({ messageUuid: "old", matchIndex: 1 });
+    state().goToPrevMatch();
+    expect(current()).toMatchObject({ messageUuid: "loaded", matchIndex: 0 });
+    state().goToMatchIndex(0);
+    state().goToPrevMatch();
+    expect(current()).toMatchObject({ messageUuid: "old", matchIndex: 0 });
+    state().goToNextMatch();
+    expect(state().sessionSearch.currentMatchIndex).toBe(0);
+    expect(state().messages).toBe(window);
+    expect(state().sessionSearch.results).toEqual([]);
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "load_provider_messages")).toBe(false);
+  });
+
+  it("uses the selected path and subagent filters even if only newer pages are missing", async () => {
+    await state().navigate({ project: A, session: A1 });
+    useAppStore.setState({
+      pagination: { ...state().pagination, hasMore: false, newerOffset: 2 },
+      excludeSidechain: true,
+      showSystemMessages: false,
+      parentSessionStack: [A2],
+      conversationBranches: {
+        points: [{ parentUuid: "fork", optionIds: [0, 1], defaultOption: 1, parentOption: null }],
+        options: [
+          { point: 0, headUuid: "a", anchorUuid: "a" },
+          { point: 0, headUuid: "b", anchorUuid: "b" },
+        ],
+        membership: { a: 0, b: 1, c: 1 },
+      },
+      branchSelections: { fork: "a" },
+    });
+    overrides.search_session_messages = () => [];
+    state().setSearchFilterType("toolId");
+    await state().setSessionSearchQuery("call");
+    expect(apiMock).toHaveBeenCalledWith("search_session_messages", {
+      sessionPath: A1.file_path, provider: "claude",
+      excludeSidechain: false, showSystemMessages: false, hiddenUuids: ["b", "c"],
+      query: "call", filterType: "toolId",
+    });
+    expect(state().sessionSearch.currentMatchIndex).toBe(-1);
+  });
+
+  it.each(PROVIDER_IDS)("searches a partial %s transcript without a full fetch", async (provider) => {
+    await state().navigate({ project: A, session: A1 });
+    useAppStore.setState({ selectedSession: { ...A1, provider } });
+    const visible = state().messages;
+    overrides.search_session_messages = () => [
+      { messageUuid: "old", messageIndex: 0, matchCount: 2 },
+    ];
+    await state().setSessionSearchQuery("old");
+    expect(apiMock).toHaveBeenCalledWith("search_session_messages", expect.objectContaining({
+      provider, sessionPath: A1.file_path, query: "old",
+    }));
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "load_provider_messages")).toBe(false);
+    expect(state().messages).toBe(visible);
+    expect(occurrenceCount(state().sessionSearch.matches)).toBe(2);
+  });
+
+  it("ignores stale Codex responses after another query, a filter change, or clearing", async () => {
+    await state().navigate({ project: A, session: A1 });
+    useAppStore.setState({ selectedSession: { ...A1, provider: "codex" } });
+    const previous = gate<SessionSearchHit[]>();
+    overrides.search_session_messages = ({ query }) => query === "first"
+      ? previous.promise
+      : [{ messageUuid: "latest", messageIndex: 1, matchCount: 1 }];
+    const a = state().setSessionSearchQuery("first");
+    const skipped = state().setSessionSearchQuery("middle");
+    const latest = state().setSessionSearchQuery("next");
+    previous.resolve([]);
+    await Promise.all([a, skipped, latest]);
+    expect(apiMock.mock.calls.filter(([cmd]) => cmd === "search_session_messages")
+      .map(([, args]) => args.query)).toEqual(["first", "next"]);
+    expect(apiMock).toHaveBeenCalledWith("search_session_messages", expect.objectContaining({ provider: "codex" }));
+    expect(state().sessionSearch.matches[0]?.messageUuid).toBe("latest");
+    for (const reset of [() => state().setSearchFilterType("toolId"), () => state().clearSessionSearch()]) {
+      const pending = gate<SessionSearchHit[]>();
+      overrides.search_session_messages = () => pending.promise;
+      const request = state().setSessionSearchQuery("new");
+      reset();
+      pending.reject(new Error("late failure"));
+      await request;
+      expect(state().sessionSearch.matches).toEqual([]);
+      expect(state().sessionSearch.isSearching).toBe(false);
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refreshes hidden matches after a display filter changes an otherwise identical window", async () => {
+    await state().navigate({ project: A, session: A1 });
+    useAppStore.setState({ showSystemMessages: true });
+    overrides.search_session_messages = ({ showSystemMessages }) => showSystemMessages
+      ? [{ messageUuid: "old-progress", messageIndex: 0, matchCount: 1 }] : [];
+    await state().setSessionSearchQuery("progress");
+    expect(state().sessionSearch.matches[0]?.messageUuid).toBe("old-progress");
+    useAppStore.setState({ showSystemMessages: false });
+    await state().reloadCurrent("filter");
+    await vi.waitFor(() => expect(state().sessionSearch.matches).toEqual([]));
+    expect(state().sessionSearch.query).toBe("progress");
+    expect(apiMock.mock.calls.filter(([cmd]) => cmd === "search_session_messages")
+      .map(([, args]) => args.showSystemMessages)).toEqual([true, false]);
+  });
+
+  it("groups dense matches in fully loaded sessions and never reuses a stale window", async () => {
+    await state().navigate({ project: A, session: A1 });
+    const messages = [
+      { ...message("old"), content: "aa" },
+      { ...message("new"), content: "a".repeat(10_000) },
+    ];
+    useAppStore.setState({
+      messages,
+      pagination: { ...state().pagination, hasMore: false, totalCount: 2, currentOffset: 2 },
+    });
+    await state().setSessionSearchQuery("a");
+    const { matches } = state().sessionSearch;
+    expect(matches).toHaveLength(2);
+    expect(occurrenceCount(matches)).toBe(10_002);
+    expect(occurrenceAt(matches, 9_999)).toMatchObject({ messageUuid: "new", matchIndex: 0 });
+    expect(occurrenceAt(matches, 10_000)).toMatchObject({ messageUuid: "old", matchIndex: 1 });
+    useAppStore.setState({ messages: [message("other"), message("row")] });
+    await state().setSessionSearchQuery("a");
+    expect(state().sessionSearch.matches).toEqual([]);
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "search_session_messages")).toBe(false);
+  });
+
+  it("reuses complete windows locally without changing the existing occurrence order", async () => {
+    await state().navigate({ project: A, session: A1 });
+    useAppStore.setState({
+      messages: [message("loaded")],
+      pagination: { ...state().pagination, hasMore: false, totalCount: 1, currentOffset: 1 },
+    });
+    await state().setSessionSearchQuery("d");
+    const { matches } = state().sessionSearch;
+    expect(occurrenceCount(matches)).toBe(2);
+    expect(occurrenceAt(matches, 0)?.matchIndex).toBe(1);
+    expect(occurrenceAt(matches, 1)?.matchIndex).toBe(0);
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "search_session_messages")).toBe(false);
+    expect(apiMock.mock.calls.some(([cmd]) => cmd === "load_provider_messages")).toBe(false);
   });
 });
 

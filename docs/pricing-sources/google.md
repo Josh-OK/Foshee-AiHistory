@@ -156,3 +156,8 @@ Every Gemini entry re-checked against https://ai.google.dev/gemini-api/docs/pric
 - **`gemini-3.7-flash` / `gemini-3.5-flash`**: not on the pricing page; the deprecations page says their endpoints "automatically route API requests to `gemini-3.8-flash`" / "`gemini-3.6-flash`". Kept at their recorded rates and dates.
 - **Added Gemini 4** (not on the Free tier; implicit caching only): `gemini-4-carbon` and `gemini-4-argon` "$2.00 through November 30, 2026. $4.00 starting December 1, 2026." input, $10 → $20 output, $0.10 → $0.20 caching — recorded at the current rate with the December rate in `note`, as for 3.8 Flash; `gemini-4-neon` 3 / 15 / 0.15; `gemini-4-hydrogen` 1.50 / 7.50 / 0.075. No long-context tier is published.
 - **Not added**: Gemini Omni Flash (`gemini-omni-1.1/1.2-flash`, video generation), Nano Banana 2.1 (image), TTS and Live models — not coding-assistant chat models.
+
+## 2026-12-08 update (pricing watch #647)
+
+- **`gemini-4-argon` retires 2026-12-15.** https://ai.google.dev/gemini-api/docs/deprecations (now served from aistudio.google.com/docs/deprecations), "Gemini 4 models": `gemini-4-argon`, released October 13, 2026, shutdown December 15, 2026, replacement `gemini-4-carbon`; "API requests to gemini-4-argon will automatically route to gemini-4-carbon" at Gemini 4 Carbon rates. Recorded `deprecatedAt: 2026-12-15`, `replacedBy: gemini-4-carbon`. The pricing page lists both at $4.00 / $20.00 / $0.20 (Standard, paid tier), so the routed period needs no new `earlierRates` item. LiteLLM reported the date first.
+- **`gemini-omni-1.1-flash` / `gemini-omni-1.2-flash`** are still listed by the watch as new models; they stay excluded (video generation, see the 2026-11-22 audit) and drop out of the 45-day window in December.

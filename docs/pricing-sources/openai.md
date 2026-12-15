@@ -110,3 +110,10 @@ The Standard and Fast tables of https://developers.openai.com/api/docs/pricing n
 - **Fast:** 10 / 1 / 12.5 / 60; long 20 / 2 / 25 / 90.
 - The promotional rates (4 / 0.4 / 5 / 20, long 8 / 0.8 / 10 / 30, fast 8 / 0.8 / 10 / 40, long 16 / 1.6 / 20 / 60) are kept as `earlierRates` with `until: 2026-11-30`, so usage up to and including that day is still priced at them. `gpt-daybreak-blue-latest` mirrors the entry.
 - `verifiedAt` is unchanged: this was a targeted check, not a full audit.
+
+## 2026-12-08 update (pricing watch #647)
+
+Targeted check against https://developers.openai.com/api/docs/pricing, not a full re-audit; `verifiedAt` is unchanged.
+
+- **`gpt-5.6-sol`: unchanged.** Standard: `| gpt-5.6-sol | $5.00 | $30.00 | $0.50 | $6.25 | $12.50 | $10.00 | $45.00 | $1.00 | $12.50 | $25.00 |` (short input / output / cached / 30m write / 12h write, then the same for > 272K). Fast: 10 / 60 / 1 / 12.50, long 20 / 90 / 2 / 25. No promotion or later change is announced for it.
+- **OpenRouter's $5.50 / $33 / $0.55 / $6.875 is not an official rate.** It is exactly 10% above Standard, and no row on the page has those numbers. The page says "Regional processing (data residency) endpoints are charged a 10% uplift for models released on or after March 5, 2026. FedRAMP endpoints are also charged a 10% uplift.", which matches the figure; the page does not say which endpoint OpenRouter uses. Recorded in `known-feed-differences.json`, replacing the earlier Batch-row entries, which the feed no longer reports.

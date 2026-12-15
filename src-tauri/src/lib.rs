@@ -60,8 +60,8 @@ use crate::commands::{
     },
     multi_provider::{
         detect_providers, get_conversation_branches, get_provider_message_offset,
-        load_provider_messages, load_provider_messages_paginated, load_provider_session_by_path,
-        load_provider_sessions, load_provider_sessions_page, scan_all_projects,
+        load_matching_provider_sessions, load_provider_messages, load_provider_messages_paginated,
+        load_provider_session_by_path, load_provider_sessions_page, scan_all_projects,
         search_all_providers,
     },
     project::{
@@ -74,7 +74,7 @@ use crate::commands::{
         load_session_api_view, load_session_messages, load_session_messages_paginated,
         move_session_to_project, open_resume_in_terminal, preview_unavailable_session_cleanup,
         read_restore_target, rename_opencode_session_title, rename_session_native,
-        reset_session_native_name, restore_file, search_messages,
+        reset_session_native_name, restore_file, search_messages, search_session_messages,
     },
     settings::{delete_preset, get_preset, load_presets, save_preset},
     stats::{
@@ -88,7 +88,7 @@ use crate::commands::{
     watcher::{self, start_file_watcher, stop_file_watcher},
     wsl::{detect_wsl_distros, is_wsl_available},
 };
-use crate::multi_window::{get_window_target, open_window};
+use crate::multi_window::{get_window_target, open_window, set_window_session};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -330,12 +330,13 @@ fn run_tauri() {
             // Multi-provider commands
             detect_providers,
             scan_all_projects,
-            load_provider_sessions,
+            load_matching_provider_sessions,
             load_provider_sessions_page,
             load_provider_session_by_path,
             load_provider_messages,
             load_provider_messages_paginated,
             get_provider_message_offset,
+            search_session_messages,
             get_conversation_branches,
             search_all_providers,
             // Archive commands
@@ -365,14 +366,15 @@ fn run_tauri() {
             menu::native::ack_menu_events,
             // Several windows (desktop only; issue #656)
             open_window,
-            get_window_target
+            get_window_target,
+            set_window_session
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
             window_state::on_run_event(app, &event);
             if let tauri::RunEvent::Exit = event {
-                app.state::<watcher::WatcherState>().stop();
+                app.state::<watcher::WatcherState>().stop_on_exit();
             }
             // macOS-only: Spotlight / Dock / Finder launches don't re-exec
             // argv, so `tauri-plugin-single-instance` cannot see them. The OS
@@ -1049,59 +1051,42 @@ fn write_generated_token_file(token: &str) -> Option<std::path::PathBuf> {
 /// Start a `notify`-based file watcher that pushes change events into the
 /// broadcast channel on `state.event_tx`.
 ///
-/// Returns the debouncer handle — it must be kept alive for the watcher to
-/// continue running.  Returns `None` if the watched directory doesn't exist.
+/// Keep both the native watcher and any recent-session checks alive.
 #[cfg(feature = "webui-server")]
 fn start_server_file_watcher(
     state: &std::sync::Arc<server::state::AppState>,
-) -> Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>> {
-    let watch_paths = crate::commands::watcher::collect_watch_paths();
-    if watch_paths.is_empty() {
+) -> Option<commands::watcher::ActiveWatcher> {
+    let roots = commands::watcher::collect_watch_paths();
+    if roots.is_empty() {
         eprintln!("⚠ No supported provider directories found; real-time file watcher disabled");
         return None;
     }
-
     let tx = state.event_tx.clone();
-
-    let mut debouncer = notify_debouncer_mini::new_debouncer(
-        std::time::Duration::from_millis(500),
-        move |result: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            if let Ok(events) = result {
-                for event in events {
-                    if let Some(watch_event) = crate::commands::watcher::to_file_watch_event(&event)
-                    {
-                        // The search cache self-validates per file (size, mtime)
-                        // at serve time; no push invalidation needed here.
-                        // Ignore send errors (no active subscribers yet)
-                        let _ = tx.send(watch_event);
-                    }
-                }
-            }
-        },
-    )
-    .ok()?;
-
-    let mut watched_count = 0usize;
-    for path in &watch_paths {
-        match debouncer
-            .watcher()
-            .watch(path, notify::RecursiveMode::Recursive)
-        {
-            Ok(()) => {
-                crate::commands::watcher::prime_watch_signatures(path);
-                watched_count += 1;
-                eprintln!("👁 File watcher active: {}", path.display());
-            }
-            Err(e) => {
-                eprintln!("⚠ Failed to watch {}: {e}", path.display());
-            }
+    let notify = move |event: &notify_debouncer_mini::DebouncedEvent| {
+        if let Some(change) = commands::watcher::to_file_watch_event(event) {
+            // No active subscribers yet is fine.
+            let _ = tx.send(change);
         }
-    }
-
-    if watched_count == 0 {
+    };
+    #[cfg(target_os = "macos")]
+    let recent = commands::watcher::recent::listen(
+        &roots,
+        notify.clone(),
+        None::<fn(&str)>,
+        commands::watcher::recent::Selections::default(),
+    );
+    let active = commands::watcher::watch_roots(roots, move |event| {
+        // Keep the JSONL fallback tied to this server watcher.
+        #[cfg(target_os = "macos")]
+        let _keep_alive = &recent;
+        notify(event);
+    });
+    if let Some(watcher) = &active {
+        for path in &watcher.roots {
+            eprintln!("👁 File watcher active: {}", path.display());
+        }
+    } else {
         eprintln!("⚠ Real-time updates disabled (no watch path could be registered)");
-        return None;
     }
-
-    Some(debouncer)
+    active
 }

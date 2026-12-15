@@ -18,7 +18,7 @@
 //   not of an overscanned row above the viewport.
 // - Analytics heatmap: the day numbers reach 4.5:1 on their cells (colours
 //   resolved by WebKit's own canvas), light and dark.
-// - Transcript search: the placeholder fits the input in every locale, at a
+// - Transcript search: the placeholder and no-match feedback fit the input at a
 //   narrow desktop main pane (navigator open) and on a phone.
 
 import fs from "node:fs";
@@ -315,7 +315,7 @@ describe.skipIf(!ENABLED)("app layout in WebKit", () => {
 
   for (const { id, locale, storage } of transcriptCases) {
     const label = `${id} ${locale}${storage["navigator-open"] === "true" ? " (inspector open)" : ""}`;
-    it(`${label}: search placeholder fits, date label sits outside the message list`, async () => {
+    it(`${label}: search input and feedback fit, date label sits outside the message list`, async () => {
       const { session, page, t } = await openScenario(id, { locale, storage });
       try {
         const search = page.getByRole("textbox", { name: t("messageViewer.searchPlaceholder"), exact: true });
@@ -354,6 +354,30 @@ describe.skipIf(!ENABLED)("app layout in WebKit", () => {
         expect(label.text).toMatch(/\S/);
         expect(label.height).toBeGreaterThan(0);
         expect.soft(overlapArea(label, list), `date label "${label.text}" overlaps the message list`).toBe(0);
+
+        // A miss must stay in the toolbar. Putting it above the virtual rows
+        // moves a live reader away from the bottom and defers new messages.
+        await search.fill("not-a-hit-in-this-session-".repeat(6));
+        const miss = page.getByRole("search").locator('[role="status"]');
+        await miss.waitFor({ state: "visible", timeout: 5000 });
+        expect(await miss.textContent()).toContain(t("messageViewer.noSearchResults"));
+        // An empty search does not have a navigable occurrence number.
+        expect(await miss.innerText()).not.toMatch(/\d+\/\d+/);
+        const room = await miss.evaluate((el) => {
+          const input = el.parentElement.querySelector("input");
+          const style = getComputedStyle(input);
+          const rect = input.getBoundingClientRect();
+          const badge = el.getBoundingClientRect();
+          const clear = el.parentElement.querySelector("button").getBoundingClientRect();
+          return {
+            afterText: badge.left - (rect.right - parseFloat(style.paddingRight)),
+            beforeClear: clear.left - badge.right,
+            inputRoom: rect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+          };
+        });
+        expect(room.afterText).toBeGreaterThanOrEqual(0);
+        expect(room.beforeClear).toBeGreaterThanOrEqual(0);
+        expect(room.inputRoom).toBeGreaterThan(80);
       } finally {
         await session.close();
       }

@@ -1,4 +1,4 @@
-// Long monospace tokens wrap inside their card in every UI language
+// Long log values and monospace tokens wrap inside their card
 // (inner-UI plan F1b, CJK wrapping follow-up).
 //
 // Real WebKit, a 390x844 phone at root font scale 125%. Korean text breaks
@@ -30,11 +30,13 @@ const ENABLED = browserRequirement({ webkit: true, server: true }, { label: "cjk
 const SCENARIO_ID = "transcript-cjk--390x844--dark";
 const COMMIT_HASH = "41ac2d22cac2e71a47a5050f41c90efa797cca57";
 const GLOB_PATTERN = "packages/platform/services/notifications/internal/adapters/**/templates/transactional/*.tsx";
+const LOG_HIT = "traceId";
+const LOG_TOKEN = "abcde0123456789f".repeat(18) + LOG_HIT + "aabbccdd";
 
 let app;
 let browser;
 
-/** The Korean session's last answer becomes a `/review <hash>` command and a Glob call. */
+/** Include a long text response alongside the command and Glob call. */
 function addLongMonoCases(fixture) {
   const project = fixture.projects.find((p) => p.name === "kiln-renderers");
   const session = project.sessions.find((s) => s.title === fixture.namedSessions["cjk-ko"].title);
@@ -46,6 +48,7 @@ function addLongMonoCases(fixture) {
   records.findLast((record) => record.type === "assistant").message.content = [
     { type: "text", text: `<command-name>/review</command-name><command-args>${COMMIT_HASH}</command-args>` },
     { type: "tool_use", id: "toolu_long_mono_glob", name: "Glob", input: { pattern: GLOB_PATTERN } },
+    { type: "text", text: LOG_TOKEN },
   ];
   fs.writeFileSync(session.filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
 }
@@ -71,7 +74,7 @@ afterAll(async () => {
  */
 const tokenGeometry = (page, token) =>
   page.evaluate((token) => {
-    const owner = [...document.querySelectorAll("code, span, div")].findLast(
+    const owner = [...document.querySelectorAll("code, span, div, .prose p")].findLast(
       (el) =>
         getComputedStyle(el).textOverflow !== "ellipsis" &&
         [...el.childNodes].some((n) => n.nodeType === 3 && (n.nodeValue ?? "").includes(token)),
@@ -115,6 +118,34 @@ const CASES = [
   ["a commit hash passed to /review (command argument)", COMMIT_HASH, (page) => page.getByRole("button", { name: /\/review/ }).click()],
   ["a long path pattern in a Glob call", GLOB_PATTERN, (page, run) => run({ do: "expandToolRows", tools: ["Glob"] })],
 ];
+
+describe.skipIf(!ENABLED)("desktop assistant answers (real WebKit)", () => {
+  it.each(["en", "ko", "ja"])("%s keeps an unbroken log value inside the answer before and during search", async (locale) => {
+    const id = "transcript-cjk--1440x900--light";
+    const session = await openScenario(browser, app, id, { locale });
+    try {
+      const geometry = await tokenGeometry(session.page, LOG_TOKEN);
+      expect(geometry).not.toBeNull();
+      expect(geometry.textWidth).toBeGreaterThan(geometry.room);
+      expect(geometry.glyphRight).toBeLessThanOrEqual(geometry.cardInnerRight + 0.5);
+      expect(geometry.overflowing).toEqual([]);
+
+      const scenario = expandScenarios().find((s) => s.id === id);
+      const run = createActions({ session, scenario, manifest: app.fixture, t: session.t });
+      await run({ do: "transcriptSearch", query: LOG_HIT });
+      const hit = session.page.locator('main mark[data-search-highlight="current"]').first();
+      await hit.waitFor({ state: "visible" });
+      const inRow = await hit.evaluate((el) => {
+        const row = el.closest("[data-message-uuid]").getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return rect.left >= Math.max(0, row.left) - 1 && rect.right <= Math.min(innerWidth, row.right) + 1;
+      });
+      expect(inRow).toBe(true);
+    } finally {
+      await session.close();
+    }
+  }, 120_000);
+});
 
 describe.skipIf(!ENABLED)("long monospace tokens wrap inside their card (real WebKit)", () => {
   it.each(["ko", "ja", "en"].flatMap((locale) => CASES.map((c) => [locale, ...c])))(

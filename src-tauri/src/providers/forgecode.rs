@@ -1,6 +1,7 @@
 use super::scan_report::ScanReport;
 use super::ProviderInfo;
 use crate::commands::session::NativeRenameResult;
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::utils::{build_provider_message, search_json_value_case_insensitive};
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -131,7 +132,17 @@ pub(crate) fn load_sessions_reporting(
     let workspace_id = parse_workspace_project_path(project_path)
         .ok_or_else(|| format!("Invalid ForgeCode project path: {project_path}"))?;
 
-    if let Some(sessions) = load_sessions_from_db(&base_path, &workspace_id, report) {
+    if let Some(sessions) = super::summary_cache::read(
+        PROVIDER_ID,
+        Path::new(project_path),
+        || {
+            if !report.is_empty() {
+                return None;
+            }
+            super::message_source::Version::database(Path::new(&base_path).join(".forge.db"))
+        },
+        || load_sessions_from_db(&base_path, &workspace_id, report),
+    ) {
         return Ok(sessions);
     }
     log::debug!("ForgeCode: no sessions found for workspace {workspace_id}");
@@ -155,12 +166,25 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Search `ForgeCode` messages using the detected database path.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base_path = get_base_path().ok_or_else(|| "ForgeCode not found".to_string())?;
-    Ok(search_from_path(&base_path, query, limit))
+    Ok(search_from_path(&base_path, query, limit, filters))
 }
 
 /// Search `ForgeCode` messages from an explicit base path.
-fn search_from_path(base_path: &str, query: &str, limit: usize) -> Vec<ClaudeMessage> {
+fn search_from_path(
+    base_path: &str,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     let query_lower = query.to_lowercase();
     let Some(conn) = open_db(base_path) else {
         return Vec::new();
@@ -175,6 +199,9 @@ fn search_from_path(base_path: &str, query: &str, limit: usize) -> Vec<ClaudeMes
     let mut results = Vec::new();
 
     for row in rows {
+        if !filters.matches_session(&row.conversation_id) {
+            continue;
+        }
         let created_at = normalize_timestamp_text(&row.created_at);
         let updated_at = latest_timestamp(&row.created_at, &row.updated_at);
         let project_path = project_virtual_path(&row.workspace_id);
@@ -195,7 +222,9 @@ fn search_from_path(base_path: &str, query: &str, limit: usize) -> Vec<ClaudeMes
             if let Some(content) = &message.content {
                 if search_json_value_case_insensitive(content, &query_lower) {
                     message.project_path = Some(project_path.clone());
-                    results.push(message);
+                    if filters.matches(&message) {
+                        results.push(message);
+                    }
                 }
             }
         }
@@ -416,11 +445,12 @@ fn scan_projects_from_db(base_path: &str, report: &ScanReport) -> Option<Vec<Cla
     let mut workspaces: BTreeMap<String, ProjectAccumulator> = BTreeMap::new();
 
     for row in rows {
-        let message_count = parse_context_entries(&row.context_json).len();
+        let context: Value = serde_json::from_str(&row.context_json).unwrap_or_default();
+        let message_count = context_entries(&context).len();
         let last_modified = latest_timestamp(&row.created_at, &row.updated_at);
-        let extracted_display_name =
-            extract_workspace_display_name_from_context_json(&row.context_json);
-        let extracted_cwds = extract_cwds_from_context_json(&row.context_json);
+        let extracted_display_name = extract_workspace_display_name_from_value(&context);
+        let mut extracted_cwds = BTreeMap::new();
+        collect_cwd_votes(&context, &mut extracted_cwds);
 
         let entry = workspaces.entry(row.workspace_id).or_default();
         entry.session_count += 1;
@@ -468,14 +498,18 @@ fn load_sessions_from_db(
     let db_path = Path::new(base_path).join(".forge.db");
     let columns = resolve_conversation_columns(&conn)?;
     let rows = load_workspace_rows(&conn, &columns, workspace_id, &db_path, report)?;
-    let project_name = resolve_workspace_display_name_from_rows(workspace_id, &rows);
+    let mut display_name_votes = BTreeMap::new();
 
     let mut sessions: Vec<ClaudeSession> = rows
         .into_iter()
         .filter(|row| !row.context_json.trim().is_empty())
         .map(|row| {
-            let entries = parse_context_entries(&row.context_json);
-            let has_tool_use = context_entries_have_tool_use(&entries);
+            let context: Value = serde_json::from_str(&row.context_json).unwrap_or_default();
+            if let Some(display_name) = extract_workspace_display_name_from_value(&context) {
+                *display_name_votes.entry(display_name).or_default() += 1;
+            }
+            let entries = context_entries(&context);
+            let has_tool_use = context_entries_have_tool_use(entries);
             let first_message_time = normalize_timestamp_text(&row.created_at);
             let last_message_time = latest_timestamp(&row.created_at, &row.updated_at);
 
@@ -483,7 +517,7 @@ fn load_sessions_from_db(
                 session_id: session_virtual_path(&row.workspace_id, &row.conversation_id),
                 actual_session_id: row.conversation_id.clone(),
                 file_path: session_file_virtual_path(&row.workspace_id, &row.conversation_id),
-                project_name: project_name.clone(),
+                project_name: String::new(),
                 message_count: entries.len(),
                 first_message_time,
                 last_message_time: last_message_time.clone(),
@@ -499,6 +533,10 @@ fn load_sessions_from_db(
         })
         .collect();
 
+    let project_name = choose_workspace_display_name(workspace_id, &display_name_votes);
+    for session in &mut sessions {
+        session.project_name.clone_from(&project_name);
+    }
     sessions.sort_by(|a, b| compare_timestamps(&b.last_modified, &a.last_modified));
     Some(sessions)
 }
@@ -671,6 +709,15 @@ fn load_conversation_row(
         })
     })
     .ok()
+}
+
+/// Borrow the message array while computing counts and project metadata.
+fn context_entries(value: &Value) -> &[Value] {
+    value
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 /// Parse `ForgeCode` context JSON into a list of entry values.
@@ -1553,24 +1600,6 @@ fn value_to_f64(value: &Value) -> Option<f64> {
     }
 }
 
-/// Resolve the preferred `ForgeCode` workspace display name from aggregated rows.
-fn resolve_workspace_display_name_from_rows(
-    workspace_id: &str,
-    rows: &[ConversationRow],
-) -> String {
-    let mut display_name_votes: BTreeMap<String, usize> = BTreeMap::new();
-
-    for row in rows {
-        if let Some(display_name) =
-            extract_workspace_display_name_from_context_json(&row.context_json)
-        {
-            *display_name_votes.entry(display_name).or_default() += 1;
-        }
-    }
-
-    choose_workspace_display_name(workspace_id, &display_name_votes)
-}
-
 /// Choose the best workspace display name from vote counts.
 fn choose_workspace_display_name(
     workspace_id: &str,
@@ -1586,12 +1615,6 @@ fn choose_workspace_display_name(
         })
         .map(|(display_name, _)| display_name.clone())
         .unwrap_or_else(|| project_display_name(workspace_id))
-}
-
-/// Extract a workspace display name from `ForgeCode` context JSON.
-fn extract_workspace_display_name_from_context_json(context_json: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(context_json).ok()?;
-    extract_workspace_display_name_from_value(&parsed)
 }
 
 /// Extract a workspace display name from a JSON value.
@@ -1659,15 +1682,6 @@ fn display_name_from_cwd(cwd: &str, home_dir: Option<&Path>) -> Option<String> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(ToString::to_string)
-}
-
-/// Extract cwd values from `ForgeCode` context JSON.
-fn extract_cwds_from_context_json(context_json: &str) -> BTreeMap<String, usize> {
-    let mut cwd_votes = BTreeMap::new();
-    if let Ok(parsed) = serde_json::from_str::<Value>(context_json) {
-        collect_cwd_votes(&parsed, &mut cwd_votes);
-    }
-    cwd_votes
 }
 
 /// Collect cwd vote counts from `ForgeCode` conversation rows.
@@ -2649,7 +2663,7 @@ mod tests {
         drop(conn);
 
         let base = tmp.path().to_string_lossy().to_string();
-        let results = search_from_path(&base, "tell me why", 10);
+        let results = search_from_path(&base, "tell me why", 10, &SearchFilters::unrestricted());
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].provider.as_deref(), Some("forgecode"));
@@ -2672,7 +2686,9 @@ mod tests {
         }));
 
         // The model-facing wrapper is not part of what the user typed.
-        assert!(search_from_path(&base, "system_date", 10).is_empty());
+        assert!(
+            search_from_path(&base, "system_date", 10, &SearchFilters::unrestricted()).is_empty()
+        );
     }
 
     #[test]
@@ -2713,7 +2729,7 @@ mod tests {
         let base = tmp.path().to_string_lossy().to_string();
 
         let projects = scan_projects_from_db(&base, &ScanReport::default()).unwrap();
-        let results = search_from_path(&base, "needle", 10);
+        let results = search_from_path(&base, "needle", 10, &SearchFilters::unrestricted());
         assert_eq!(results.len(), 2);
         for (conversation, cwd) in [
             ("a1b2c3d4-0000-4000-8000-000000000001", "/work/client-a/app"),

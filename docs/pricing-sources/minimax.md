@@ -99,3 +99,8 @@
 - **Added `minimax-m3.1-flash`**: `MiniMax-M3.1-Flash $0.15 $0.60 $0.015`, no cache-write column, no Priority row. OpenRouter's off-peak $0.075 / $0.3 is not an official rate.
 - **M2.1 / M2.1-highspeed / M2**: listed under "Retired Models" with no retirement date; notes updated, no `deprecatedAt`.
 - **2026-11-23 (watch):** the official page (https://platform.minimax.io/docs/pricing/overview) still lists M3.1-Flash at $0.15 / $0.60 / $0.015 with no off-peak row. OpenRouter's $0.075 / $0.3 / $0.0075 is recorded in `known-feed-differences.json`.
+
+## 2026-12-08 update (pricing watch #647)
+
+- **`minimax-m4` (not added yet).** https://platform.minimax.io/docs/guides/pricing-paygo, LLM: `MiniMax-M4 $0.80 $3.10 $0.05` (input / output / cache read), no cache-write column, no context tier, no Priority row, no discount note. OpenRouter agrees on $0.8 / $3.1. As with M3.1-Flash, adding it waits for the next full audit (`verifiedAt` cannot be later than `auditedAt`). Until then its usage shows as unpriced.
+- **`minimax-m3.1-flash` and `minimax-m3` unchanged**: $0.15 / $0.60 / $0.015; M3 (now under "Legacy Models") ≤ 512k $0.30 / $1.20 / $0.06, > 512k $0.60 / $2.40 / $0.12, "Permanent 50% off", Priority 1.5x.

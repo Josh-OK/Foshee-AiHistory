@@ -52,9 +52,9 @@
 //! Known envelope: Claude rows missing a timestamp are stamped with
 //! `Utc::now()` by `ClaudeMessage::try_from` (pre-existing behavior), so the
 //! message pipeline's day bucket for such rows is frozen at build time — the
-//! cold scan itself is already nondeterministic for them. Provider
-//! (non-Claude) stats paths are not cached: their session paths are virtual
-//! (`opencode://` …) and carry no `(size, mtime)` identity.
+//! cold scan itself is already nondeterministic for them. Other providers use
+//! `provider_cache` for global statistics. Their virtual session paths are
+//! resolved to provider-specific inputs before reusing any totals.
 //!
 //! ## Rate periods
 //!

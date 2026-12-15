@@ -80,6 +80,11 @@ interface ModelPricingEntry extends ModelPricing {
   deprecatedAt?: string;
   /** Provider-recommended replacement model id, when announced with the retirement. */
   replacedBy?: string;
+  /**
+   * Model the provider sends this model's requests to from `deprecatedAt` on,
+   * when it reroutes them instead of rejecting them. Requests keep working.
+   */
+  routedTo?: string;
   note?: string;
   /** Rate sets before the entry's own rates, ascending by `until`. */
   earlierRates?: EarlierModelPricing[];
@@ -226,6 +231,8 @@ export interface ModelLifecycle {
   status: "active" | "retiring" | "retired";
   deprecatedAt?: string;
   replacedBy?: string;
+  /** Set when requests are rerouted to this model after `deprecatedAt` instead of failing. */
+  routedTo?: string;
 }
 
 /** Days before a shutdown date at which a model is reported as `retiring`. */
@@ -257,7 +264,12 @@ export const getModelLifecycle = (
     : entry.deprecatedAt <= horizonIso
       ? "retiring"
       : "active";
-  return { status, deprecatedAt: entry.deprecatedAt, replacedBy: entry.replacedBy };
+  return {
+    status,
+    deprecatedAt: entry.deprecatedAt,
+    replacedBy: entry.replacedBy,
+    ...(entry.routedTo ? { routedTo: entry.routedTo } : {}),
+  };
 };
 
 /**

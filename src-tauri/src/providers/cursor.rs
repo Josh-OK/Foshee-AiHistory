@@ -1,3 +1,4 @@
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::scan_report::ScanReport;
 use crate::providers::ProviderInfo;
@@ -883,6 +884,14 @@ fn attach_composer_token_usage(composer: &Value, messages: &mut [ClaudeMessage])
 
 /// Search across all Cursor conversations
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let base = get_base_path().ok_or("Cursor not found")?;
     let global_db_path = base.join("globalStorage/state.vscdb");
 
@@ -914,6 +923,8 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
         })
         .map_err(|e| format!("Query failed: {e}"))?;
 
+    let ws_root = base.join("workspaceStorage");
+    let mut tag = composer_project_tagger(&conn, &ws_root);
     for row in rows.flatten() {
         let (key, data) = row;
         let bubble: Value = match parse_cursor_json(&data) {
@@ -927,9 +938,13 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
 
         let bubble_type = bubble.get("type").and_then(Value::as_u64).unwrap_or(0);
 
-        if let Some(msg) = convert_cursor_bubble(&bubble, bubble_type, composer_id) {
+        if let Some(mut msg) = convert_cursor_bubble(&bubble, bubble_type, composer_id) {
             if let Some(c) = &msg.content {
                 if search_json_value_case_insensitive(c, &query_lower) {
+                    tag(&mut msg);
+                    if !filters.matches(&msg) {
+                        continue;
+                    }
                     results.push(msg);
                     if results.len() >= limit {
                         break;
@@ -939,7 +954,6 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
         }
     }
 
-    tag_composer_projects(&conn, &base.join("workspaceStorage"), &mut results);
     Ok(results)
 }
 
@@ -948,7 +962,10 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
 /// [`collect_global_stats_sessions`] resolve it. A composer scan does not list
 /// (archived, no conversation, unreadable record) keeps `project_path` unset
 /// and the generic `Cursor` name.
-fn tag_composer_projects(conn: &Connection, ws_root: &Path, results: &mut [ClaudeMessage]) {
+fn composer_project_tagger<'a>(
+    conn: &'a Connection,
+    ws_root: &'a Path,
+) -> impl FnMut(&mut ClaudeMessage) + 'a {
     // Opening every workspace DB is only needed for composers that predate
     // `workspaceIdentifier`, so the legacy index is built on first need.
     let mut legacy: Option<std::collections::HashMap<String, String>> = None;
@@ -956,7 +973,7 @@ fn tag_composer_projects(conn: &Connection, ws_root: &Path, results: &mut [Claud
     let mut by_composer: std::collections::HashMap<String, Option<(String, String)>> =
         std::collections::HashMap::new();
 
-    for msg in results.iter_mut() {
+    move |msg| {
         let composer_id = msg.session_id.clone();
         let identity = by_composer
             .entry(composer_id)

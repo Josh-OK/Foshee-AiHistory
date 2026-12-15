@@ -571,6 +571,8 @@ pub struct ProviderSessionsParams {
     pub project_path: String,
     #[serde(default)]
     pub exclude_sidechain: Option<bool>,
+    #[serde(default)]
+    pub session_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -626,6 +628,18 @@ pub struct ProviderMessageOffsetParams {
     pub message_uuid: String,
     #[serde(default)]
     pub exclude_sidechain: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchParams {
+    pub provider: String,
+    pub session_path: String,
+    pub query: String,
+    pub filter_type: Option<commands::session::SessionSearchField>,
+    pub exclude_sidechain: Option<bool>,
+    pub show_system_messages: Option<bool>,
+    pub hidden_uuids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1290,10 +1304,11 @@ handler_json!(
         if p.provider == "claude" {
             require_history_path(&p.project_path)?;
         }
-        commands::multi_provider::load_provider_sessions(
+        commands::multi_provider::load_matching_provider_sessions(
             p.provider,
             p.project_path,
             p.exclude_sidechain,
+            p.session_ids,
         )
         .await
     }
@@ -1376,6 +1391,26 @@ handler_json!(
             p.session_path,
             p.message_uuid,
             p.exclude_sidechain,
+        )
+        .await
+    }
+);
+
+handler_json!(
+    search_session_messages,
+    SessionSearchParams,
+    |p: SessionSearchParams| async move {
+        if p.provider == "claude" {
+            require_history_path(&p.session_path)?;
+        }
+        commands::session::search_session_messages(
+            p.provider,
+            p.session_path,
+            p.query,
+            p.filter_type,
+            p.exclude_sidechain,
+            p.show_system_messages,
+            p.hidden_uuids,
         )
         .await
     }
@@ -1807,6 +1842,22 @@ mod tests {
         std::fs::write(project.join("session.jsonl"), "{}\n").unwrap();
         let path = project.to_string_lossy().to_string();
         (outside, path)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn palette_ids_are_optional_and_dont_bypass_history_roots() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let (_outside, project_path) = outside_project();
+        let mut args = serde_json::json!({"provider":"claude","projectPath":project_path});
+        let legacy: ProviderSessionsParams = serde_json::from_value(args.clone()).unwrap();
+        assert_eq!(legacy.session_ids, None);
+        assert!(load_provider_sessions(Json(legacy)).await.is_err());
+
+        args["sessionIds"] = serde_json::json!(["session"]);
+        let filtered: ProviderSessionsParams = serde_json::from_value(args).unwrap();
+        assert_eq!(filtered.session_ids, Some(vec!["session".to_owned()]));
+        assert!(load_provider_sessions(Json(filtered)).await.is_err());
     }
 
     #[tokio::test]

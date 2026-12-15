@@ -1,7 +1,7 @@
 {
   "name": "claude-code-history-viewer",
   "private": true,
-  "version": "2.2.5",
+  "version": "2.2.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -48,7 +48,6 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "diff": "^8.0.4",
-    "flexsearch": "^0.8.212",
     "html-to-image": "^1.11.13",
     "i18next": "^25.10.10",
     "i18next-browser-languagedetector": "^8.2.1",

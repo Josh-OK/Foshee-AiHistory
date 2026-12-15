@@ -53,6 +53,9 @@
 //! A parsed export is cached per path and reparsed only when the file
 //! changes; removing an export from Settings drops its cache entry.
 
+use super::message_source::Version;
+use crate::commands::multi_provider::window;
+use crate::commands::session::SearchFilters;
 use crate::commands::stats::session_files::{open_history_file, open_session_file};
 use crate::models::{ClaudeAiExport, ClaudeMessage, ClaudeProject, ClaudeSession};
 use crate::providers::ProviderInfo;
@@ -67,7 +70,6 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
 
 pub const PROVIDER: &str = "claude-ai";
 const DISPLAY_NAME: &str = "Claude.ai";
@@ -215,17 +217,6 @@ enum Layout {
     },
 }
 
-/// Size and modification time of what an export's data is read from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Fingerprint {
-    data: (u64, Option<SystemTime>),
-    projects: Option<(u64, Option<SystemTime>)>,
-}
-
-fn stamp(meta: &fs::Metadata) -> (u64, Option<SystemTime>) {
-    (meta.len(), meta.modified().ok())
-}
-
 /// A regular file at `path`, judged without following a symlink.
 fn regular_file(path: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(path)
@@ -259,7 +250,7 @@ fn export_folder(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Where an export's data is, and its current fingerprint.
-fn locate(path: &Path) -> Result<(Layout, Fingerprint), String> {
+fn locate(path: &Path) -> Result<(Layout, Option<Version>), String> {
     if !path.is_absolute() {
         return Err(format!(
             "claude.ai export path must be absolute: {}",
@@ -275,13 +266,7 @@ fn locate(path: &Path) -> Result<(Layout, Fingerprint), String> {
         ));
     }
     if meta.is_file() {
-        return Ok((
-            Layout::Zip(path.to_path_buf()),
-            Fingerprint {
-                data: stamp(&meta),
-                projects: None,
-            },
-        ));
+        return Ok((Layout::Zip(path.to_path_buf()), Version::file(path)));
     }
     if !meta.is_dir() {
         return Err(format!(
@@ -295,18 +280,16 @@ fn locate(path: &Path) -> Result<(Layout, Fingerprint), String> {
         fs::canonicalize(path).map_err(|e| format!("Cannot resolve {}: {e}", path.display()))?;
     let folder = export_folder(&root)?;
     let conversations = folder.join(CONVERSATIONS_FILE);
-    let data = regular_file(&conversations)
-        .map(|m| stamp(&m))
-        .ok_or_else(|| format!("{NOT_AN_EXPORT} in {}", root.display()))?;
     let projects_path = folder.join(PROJECTS_FILE);
-    let projects = regular_file(&projects_path).map(|m| stamp(&m));
+    let projects = regular_file(&projects_path).is_some();
+    let version = Version::file(&conversations).and_then(|v| v.optional(projects_path.clone()));
     Ok((
         Layout::Folder {
             root,
             conversations,
-            projects: projects.is_some().then_some(projects_path),
+            projects: projects.then_some(projects_path),
         },
-        Fingerprint { data, projects },
+        version,
     ))
 }
 
@@ -606,7 +589,7 @@ fn parse_project_names(reader: impl Read, limit: u64) -> Result<HashMap<String, 
 // ============================================================================
 
 struct Cached {
-    fingerprint: Fingerprint,
+    fingerprint: Version,
     data: Arc<ExportData>,
 }
 
@@ -615,21 +598,26 @@ struct Cached {
 static CACHE: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
 
 fn load_export(path: &Path) -> Result<Arc<ExportData>, String> {
-    let (layout, fingerprint) = locate(path)?;
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (layout, fingerprint) = locate(path)?;
     if let Some(cached) = cache.get(path) {
-        if cached.fingerprint == fingerprint {
+        if Some(&cached.fingerprint) == fingerprint.as_ref() {
             return Ok(Arc::clone(&cached.data));
         }
     }
+    cache.remove(path);
     let data = Arc::new(read_export(&layout)?);
-    cache.insert(
-        path.to_path_buf(),
-        Cached {
-            fingerprint,
-            data: Arc::clone(&data),
-        },
-    );
+    if let Some(fingerprint) = fingerprint {
+        if locate(path).ok().and_then(|(_, v)| v).as_ref() == Some(&fingerprint) {
+            cache.insert(
+                path.to_path_buf(),
+                Cached {
+                    fingerprint,
+                    data: Arc::clone(&data),
+                },
+            );
+        }
+    }
     Ok(data)
 }
 
@@ -640,6 +628,9 @@ fn retain_cached(exports: &[ExportRef]) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|path, _| keep.contains(path.as_path()));
+    window::evict(PROVIDER, |session| {
+        parse_session_path(session).is_ok_and(|(id, _, _)| !exports.iter().any(|e| e.id == id))
+    });
 }
 
 /// Drop the parsed copy of an export the user removed from Settings.
@@ -648,6 +639,9 @@ pub fn forget(path: &str) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(Path::new(trim_separators(path)));
+    let prefix = format!("{SCHEME}{}/", export_id(path));
+    crate::commands::watcher::recent::forget(&prefix);
+    window::evict(PROVIDER, |session| session.starts_with(&prefix));
 }
 
 /// Read an export the user is about to register and say what it holds; the
@@ -1412,31 +1406,38 @@ pub fn load_sessions(
     Ok(sessions)
 }
 
+fn conversation_message(conversation: &Conversation, index: usize) -> ClaudeMessage {
+    let message = &conversation.messages[index];
+    let (kind, model) = match message.role {
+        Role::User => ("user", None),
+        Role::Assistant => ("assistant", conversation.model.clone()),
+    };
+    let mut converted = build_provider_message(
+        PROVIDER,
+        message.uuid.clone(),
+        &conversation.uuid,
+        message.timestamp.clone(),
+        kind,
+        Some(kind),
+        Some(Value::Array(message.blocks.clone())),
+        model,
+    );
+    converted.stop_reason.clone_from(&message.stop_reason);
+    converted.parent_uuid = index
+        .checked_sub(1)
+        .map(|i| conversation.messages[i].uuid.clone());
+    converted
+}
+
 fn conversation_messages(conversation: &Conversation) -> Vec<ClaudeMessage> {
-    let mut previous: Option<String> = None;
-    conversation
-        .messages
-        .iter()
-        .map(|message| {
-            let (kind, model) = match message.role {
-                Role::User => ("user", None),
-                Role::Assistant => ("assistant", conversation.model.clone()),
-            };
-            let mut converted = build_provider_message(
-                PROVIDER,
-                message.uuid.clone(),
-                &conversation.uuid,
-                message.timestamp.clone(),
-                kind,
-                Some(kind),
-                Some(Value::Array(message.blocks.clone())),
-                model,
-            );
-            converted.stop_reason.clone_from(&message.stop_reason);
-            converted.parent_uuid = previous.replace(message.uuid.clone());
-            converted
-        })
+    (0..conversation.messages.len())
+        .map(|i| conversation_message(conversation, i))
         .collect()
+}
+
+pub(super) fn message_source(session_path: &str) -> Option<Version> {
+    let (id, _, _) = parse_session_path(session_path).ok()?;
+    locate(&registered_export(&id).ok()?.path).ok()?.1
 }
 
 /// The messages of one conversation, in the order claude.ai shows them.
@@ -1455,8 +1456,20 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
 
 /// Case-insensitive search across every registered export, `limit`-capped.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    Ok(search_with_filters(
+        query,
+        limit,
+        &SearchFilters::unrestricted(),
+    ))
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Vec<ClaudeMessage> {
     if query.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
@@ -1469,36 +1482,37 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
             }
         };
         for conversation in &data.conversations {
-            let matched: Vec<usize> = conversation
-                .messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    m.blocks
-                        .iter()
-                        .any(|b| search_json_value_case_insensitive(b, &query_lower))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if matched.is_empty() {
+            if !filters.matches_session(&conversation.uuid) {
                 continue;
             }
             let group = conversation.group();
             let project_name = project_display_name(&data, &group);
             let project_path = project_path(&export.id, &group);
-            let messages = conversation_messages(conversation);
-            for index in matched {
-                if results.len() >= limit {
-                    return Ok(results);
+            if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+                continue;
+            }
+            for (index, record) in conversation.messages.iter().enumerate() {
+                if !record
+                    .blocks
+                    .iter()
+                    .any(|b| search_json_value_case_insensitive(b, &query_lower))
+                {
+                    continue;
                 }
-                let mut message = messages[index].clone();
+                let mut message = conversation_message(conversation, index);
+                if !filters.matches_message(&message) {
+                    continue;
+                }
                 message.project_name = Some(project_name.clone());
                 message.project_path = Some(project_path.clone());
                 results.push(message);
+                if results.len() == limit {
+                    return results;
+                }
             }
         }
     }
-    Ok(results)
+    results
 }
 
 #[cfg(test)]

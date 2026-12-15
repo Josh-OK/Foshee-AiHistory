@@ -66,10 +66,7 @@ pub(crate) fn parse_history_value(
 /// v1 `conversations` table has no `created_at`/`updated_at` columns, so session
 /// times are derived from these. `last` falls back to `first` for single-turn
 /// conversations.
-pub(crate) fn history_time_bounds(value_json: &str) -> (Option<String>, Option<String>) {
-    let Ok(json) = serde_json::from_str::<Value>(value_json) else {
-        return (None, None);
-    };
+pub(crate) fn history_time_bounds(json: &Value) -> (Option<String>, Option<String>) {
     let Some(history) = json.get("history").and_then(Value::as_array) else {
         return (None, None);
     };
@@ -92,8 +89,7 @@ pub(crate) fn history_time_bounds(value_json: &str) -> (Option<String>, Option<S
 }
 
 /// Build a short session summary from the first user prompt in the history.
-pub(crate) fn first_prompt_summary(value_json: &str, max_chars: usize) -> Option<String> {
-    let json = serde_json::from_str::<Value>(value_json).ok()?;
+pub(crate) fn first_prompt_summary(json: &Value, max_chars: usize) -> Option<String> {
     let history = json.get("history").and_then(Value::as_array)?;
     history.iter().find_map(|e| {
         e.get("user")?
@@ -105,9 +101,75 @@ pub(crate) fn first_prompt_summary(value_json: &str, max_chars: usize) -> Option
     })
 }
 
-/// Number of renderable messages a history would produce (user + assistant).
-pub(crate) fn message_count(value_json: &str) -> usize {
-    parse_history("", value_json, "count").len()
+/// Borrow the parts that actually render. Listings and full conversion
+/// must agree on empty prompts, cancelled calls and malformed variants.
+struct Parts<'a> {
+    text: Option<&'a str>,
+    tools: &'a [Value],
+}
+
+fn parts<'a>(source: &'a Value, text_key: &str, tools_key: Option<&str>) -> Option<Parts<'a>> {
+    let text = source
+        .get(text_key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty());
+    let tools = tools_key
+        .and_then(|key| source.get(key))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    (text.is_some() || !tools.is_empty()).then_some(Parts { text, tools })
+}
+
+fn user_parts(user: &Value) -> Option<Parts<'_>> {
+    let content = user.get("content")?;
+    if let Some(prompt) = content.get("Prompt") {
+        parts(prompt, "prompt", None)
+    } else if let Some(results) = content.get("ToolUseResults") {
+        let tools = results.get("tool_use_results")?.as_array()?;
+        (!tools.is_empty()).then_some(Parts { text: None, tools })
+    } else {
+        parts(
+            content.get("CancelledToolUses")?,
+            "prompt",
+            Some("tool_use_results"),
+        )
+    }
+}
+
+fn assistant_parts(assistant: &Value) -> Option<Parts<'_>> {
+    if let Some(response) = assistant.get("Response") {
+        parts(response, "content", None)
+    } else {
+        parts(assistant.get("ToolUse")?, "content", Some("tool_uses"))
+    }
+}
+
+/// Count and flags without constructing messages or copying tool output.
+pub(crate) fn history_stats(json: &Value) -> (usize, bool, bool) {
+    let mut count = 0;
+    let mut has_tools = false;
+    let mut has_errors = false;
+    for entry in json
+        .get("history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(user) = entry.get("user").and_then(user_parts) {
+            count += 1;
+            has_errors |= user.tools.iter().any(failed_result);
+        }
+        if let Some(assistant) = entry.get("assistant").and_then(assistant_parts) {
+            count += 1;
+            has_tools |= !assistant.tools.is_empty();
+        }
+    }
+    (count, has_tools, has_errors)
+}
+
+fn failed_result(result: &Value) -> bool {
+    result.get("status").and_then(Value::as_str) == Some("Error")
 }
 
 /// `(has_tool_use, has_errors)` of parsed messages: any tool call, and any
@@ -136,30 +198,12 @@ pub(crate) fn convert_user_message(
         .unwrap_or_default()
         .to_string();
 
-    let content_obj = user.get("content")?;
-    let mut blocks: Vec<Value> = Vec::new();
-
-    if let Some(prompt) = content_obj.get("Prompt") {
-        if let Some(text) = prompt.get("prompt").and_then(Value::as_str) {
-            if !text.is_empty() {
-                blocks.push(json!({"type": "text", "text": text}));
-            }
-        }
-    } else if let Some(tool_results) = content_obj.get("ToolUseResults") {
-        push_tool_results(&mut blocks, tool_results);
-    } else if let Some(cancelled) = content_obj.get("CancelledToolUses") {
-        // A cancelled turn may carry a prompt plus the partial tool results.
-        if let Some(text) = cancelled.get("prompt").and_then(Value::as_str) {
-            if !text.is_empty() {
-                blocks.push(json!({"type": "text", "text": text}));
-            }
-        }
-        push_tool_results(&mut blocks, cancelled);
+    let parts = user_parts(user)?;
+    let mut blocks = Vec::new();
+    if let Some(text) = parts.text {
+        blocks.push(json!({"type": "text", "text": text}));
     }
-
-    if blocks.is_empty() {
-        return None;
-    }
+    push_tool_results(&mut blocks, parts.tools);
 
     Some(build_provider_message(
         provider,
@@ -179,10 +223,7 @@ pub(crate) fn convert_user_message(
 /// blocks (`ToolUseResultBlock`); all of them are shown, a `Json` one as its
 /// JSON text, as the CLI itself sends them on. `status: "Error"` (a failed or
 /// cancelled call) marks the result as an error.
-fn push_tool_results(blocks: &mut Vec<Value>, holder: &Value) {
-    let Some(results) = holder.get("tool_use_results").and_then(Value::as_array) else {
-        return;
-    };
+fn push_tool_results(blocks: &mut Vec<Value>, results: &[Value]) {
     for tr in results {
         let tool_use_id = tr.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
         let text = tr
@@ -202,7 +243,7 @@ fn push_tool_results(blocks: &mut Vec<Value>, holder: &Value) {
             "tool_use_id": tool_use_id,
             "content": text
         });
-        if tr.get("status").and_then(Value::as_str) == Some("Error") {
+        if failed_result(tr) {
             block["is_error"] = Value::Bool(true);
         }
         blocks.push(block);
@@ -215,48 +256,28 @@ pub(crate) fn convert_assistant_message(
     session_id: &str,
     idx: usize,
 ) -> Option<ClaudeMessage> {
-    let mut blocks: Vec<Value> = Vec::new();
-
-    if let Some(response) = assistant.get("Response") {
-        let text = response
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !text.is_empty() {
-            blocks.push(json!({"type": "text", "text": text}));
-        }
-    } else if let Some(tool_use) = assistant.get("ToolUse") {
-        let text = tool_use
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !text.is_empty() {
-            blocks.push(json!({"type": "text", "text": text}));
-        }
-        if let Some(tools) = tool_use.get("tool_uses").and_then(Value::as_array) {
-            for tool in tools {
-                let id = tool.get("id").and_then(Value::as_str).unwrap_or("");
-                let name = tool
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let args = tool
-                    .get("args")
-                    .cloned()
-                    .unwrap_or(Value::Object(serde_json::Map::default()));
-                let (name, input) = canonical_tool(name, args);
-                blocks.push(json!({
-                    "type": "tool_use",
-                    "id": id,
-                    "name": name,
-                    "input": input
-                }));
-            }
-        }
+    let parts = assistant_parts(assistant)?;
+    let mut blocks = Vec::new();
+    if let Some(text) = parts.text {
+        blocks.push(json!({"type": "text", "text": text}));
     }
-
-    if blocks.is_empty() {
-        return None;
+    for tool in parts.tools {
+        let id = tool.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let args = tool
+            .get("args")
+            .cloned()
+            .unwrap_or(Value::Object(serde_json::Map::default()));
+        let (name, input) = canonical_tool(name, args);
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": id,
+            "name": name,
+            "input": input
+        }));
     }
 
     let msg_id = assistant
@@ -430,6 +451,35 @@ mod tests {
     }
 
     #[test]
+    fn listing_matches_visible_rows_and_flags_even_for_incomplete_turns() {
+        let users = [
+            Value::Null,
+            json!({"content":{"Prompt":{"prompt":""}}}),
+            json!({"content":{"Prompt":{"prompt":"ok"}}}),
+            json!({"content":{"CancelledToolUses":{"prompt":"partial", "tool_use_results":[]}}}),
+            json!({"content":{"CancelledToolUses":{"tool_use_results":[{"status":"Error"}]}}}),
+            json!({"content":{"ToolUseResults":{"tool_use_results":[{"status":"Success"}]}}}),
+            json!({"content":{"Prompt":null, "ToolUseResults":{"tool_use_results":[{}]}}}),
+        ];
+        let assistants = [
+            Value::Null,
+            json!({"Response":{"content":""}}),
+            json!({"Response":{"content":"ok"}}),
+            json!({"ToolUse":{"content":"thinking", "tool_uses":[]}}),
+            json!({"ToolUse":{"tool_uses":[{"name":"example"}]}}),
+            json!({"Response":null, "ToolUse":{"tool_uses":[{}]}}),
+        ];
+        for user in users {
+            for assistant in &assistants {
+                let value = json!({"history":[{"user":user,"assistant":assistant}]});
+                let full = parse_history_value("amazonq", &value, "example");
+                let (used, errors) = session_flags(&full);
+                assert_eq!(history_stats(&value), (full.len(), used, errors), "{value}");
+            }
+        }
+    }
+
+    #[test]
     fn parse_history_walks_user_and_assistant() {
         let value = json!({
             "history": [
@@ -444,7 +494,8 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role.as_deref(), Some("user"));
         assert_eq!(msgs[1].role.as_deref(), Some("assistant"));
-        assert_eq!(message_count(&value), 2);
+        let value: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(history_stats(&value).0, 2);
         let (first, last) = history_time_bounds(&value);
         assert_eq!(first.as_deref(), Some("2025-10-08T10:00:00Z"));
         assert_eq!(last.as_deref(), Some("2025-10-08T10:00:00Z")); // single turn -> last = first

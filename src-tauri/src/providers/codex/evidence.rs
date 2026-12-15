@@ -116,11 +116,17 @@ pub(super) fn content_items(message: &mut ClaudeMessage, payload: &Value) {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct TurnState {
     current: Option<Value>,
 }
 impl TurnState {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.current
+            .as_ref()
+            .map_or(0, crate::commands::session::index_cache::json_heap_bytes)
+    }
+
     // Preserve the recorded start/context, including explicit null and unknown
     // fields. A new start clears the previous context (goal continuation is a
     // separate producer turn, not inferred from the preceding human prompt).

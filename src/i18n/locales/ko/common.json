@@ -69,6 +69,8 @@
   "common.modelLifecycle.retiringShort": "종료 예정",
   "common.modelLifecycle.retiredHint": "제공자가 {{date}}에 이 모델을 종료했습니다. 새 요청은 실패합니다.",
   "common.modelLifecycle.retiringHint": "제공자가 {{date}}에 이 모델을 종료할 예정입니다.",
+  "common.modelLifecycle.retiredRoutedHint": "제공자가 {{date}}부터 이 모델의 요청을 {{model}}(으)로 보냅니다. 요청은 계속 처리됩니다.",
+  "common.modelLifecycle.retiringRoutedHint": "제공자가 {{date}}부터 이 모델의 요청을 {{model}}(으)로 보낼 예정입니다. 요청은 계속 처리됩니다.",
   "common.modelLifecycle.replacement": "권장 대체 모델: {{model}}",
   "common.noDataAvailable": "데이터 없음",
   "common.ok": "확인",

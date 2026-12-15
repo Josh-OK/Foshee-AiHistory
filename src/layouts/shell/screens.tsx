@@ -191,7 +191,9 @@ export const ConversationScreen = ({ analyticsActions }: ViewScreenProps) => {
   const selectedSession = useAppStore((s) => s.selectedSession);
   // The branch path being read: forks show one alternative at a time (#782).
   const messages = useAppStore(selectDisplayedMessages);
-  const isLoading = useAppStore((s) => s.isLoading);
+  // Discovery can outlive a session opened from the first project batch.
+  // The viewer keeps rows hidden until its initial scroll is allowed to run.
+  const isInitializing = useAppStore((s) => s.isLoading);
   const sessionSearch = useAppStore((s) => s.sessionSearch);
   const setSessionSearchQuery = useAppStore((s) => s.setSessionSearchQuery);
   const setSearchFilterType = useAppStore((s) => s.setSearchFilterType);
@@ -205,7 +207,7 @@ export const ConversationScreen = ({ analyticsActions }: ViewScreenProps) => {
       <div className="flex-1 min-w-0 overflow-x-hidden">
         <MessageViewer
           messages={messages}
-          isLoading={isLoading}
+          isLoading={isInitializing && messages.length === 0}
           selectedSession={selectedSession}
           sessionSearch={sessionSearch}
           onSearchChange={setSessionSearchQuery}

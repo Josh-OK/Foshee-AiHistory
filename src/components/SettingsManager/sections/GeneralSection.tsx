@@ -252,25 +252,40 @@ export const GeneralSection: React.FC<GeneralSectionProps> = React.memo(({
                   role="alert"
                   className={cn(
                     "flex items-start gap-1.5 text-list rounded-md px-2 py-1.5",
-                    modelLifecycle.status === "retired"
+                    // Rerouted requests still succeed, so only a real shutdown is red.
+                    modelLifecycle.status === "retired" && !modelLifecycle.routedTo
                       ? "bg-red-500/10 text-red-700 dark:text-red-300"
                       : "bg-amber-500/10 text-amber-700 dark:text-amber-300",
                   )}
                 >
                   <TriangleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                   <span className="flex-1">
-                    {modelLifecycle.status === "retired"
-                      ? t("settingsManager.general.modelRetired", {
-                          model: settings.model,
-                          date: modelLifecycle.deprecatedAt,
-                          defaultValue: "{{model}} was retired by its provider on {{date}}; requests to it will fail.",
-                        })
-                      : t("settingsManager.general.modelRetiring", {
-                          model: settings.model,
-                          date: modelLifecycle.deprecatedAt,
-                          defaultValue: "{{model}} will be retired by its provider on {{date}}.",
-                        })}
-                    {modelLifecycle.replacedBy && (
+                    {modelLifecycle.routedTo
+                      ? modelLifecycle.status === "retired"
+                        ? t("settingsManager.general.modelRetiredRouted", {
+                            model: settings.model,
+                            date: modelLifecycle.deprecatedAt,
+                            replacement: modelLifecycle.routedTo,
+                            defaultValue: "{{model}} was retired by its provider on {{date}}; its requests now go to {{replacement}} and still work.",
+                          })
+                        : t("settingsManager.general.modelRetiringRouted", {
+                            model: settings.model,
+                            date: modelLifecycle.deprecatedAt,
+                            replacement: modelLifecycle.routedTo,
+                            defaultValue: "{{model}} will be retired by its provider on {{date}}; its requests will then go to {{replacement}} and still work.",
+                          })
+                      : modelLifecycle.status === "retired"
+                        ? t("settingsManager.general.modelRetired", {
+                            model: settings.model,
+                            date: modelLifecycle.deprecatedAt,
+                            defaultValue: "{{model}} was retired by its provider on {{date}}; requests to it will fail.",
+                          })
+                        : t("settingsManager.general.modelRetiring", {
+                            model: settings.model,
+                            date: modelLifecycle.deprecatedAt,
+                            defaultValue: "{{model}} will be retired by its provider on {{date}}.",
+                          })}
+                    {modelLifecycle.replacedBy && modelLifecycle.replacedBy !== modelLifecycle.routedTo && (
                       <>
                         {" "}
                         {t("settingsManager.general.modelReplacement", {

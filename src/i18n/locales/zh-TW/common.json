@@ -69,6 +69,8 @@
   "common.modelLifecycle.retiringShort": "將停用",
   "common.modelLifecycle.retiredHint": "提供者已於 {{date}} 停用此模型，新的請求將失敗。",
   "common.modelLifecycle.retiringHint": "提供者將於 {{date}} 停用此模型。",
+  "common.modelLifecycle.retiredRoutedHint": "自 {{date}} 起，提供者將此模型的請求轉送至 {{model}}，請求仍可正常處理。",
+  "common.modelLifecycle.retiringRoutedHint": "自 {{date}} 起，提供者將把此模型的請求轉送至 {{model}}，請求仍可正常處理。",
   "common.modelLifecycle.replacement": "建議替代模型：{{model}}",
   "common.noDataAvailable": "無可用資料",
   "common.ok": "確定",

@@ -203,6 +203,8 @@
   "settingsManager.general.modelLanguage": "모델 및 언어",
   "settingsManager.general.modelRetired": "{{model}}은(는) {{date}}에 제공자가 지원을 종료했습니다. 요청이 실패합니다.",
   "settingsManager.general.modelRetiring": "{{model}}은(는) {{date}}에 제공자가 지원을 종료할 예정입니다.",
+  "settingsManager.general.modelRetiredRouted": "{{model}}은(는) {{date}}에 제공자가 지원을 종료했습니다. 요청은 {{replacement}}(으)로 전달되어 계속 처리됩니다.",
+  "settingsManager.general.modelRetiringRouted": "{{model}}은(는) {{date}}에 제공자가 지원을 종료할 예정입니다. 이후 요청은 {{replacement}}(으)로 전달되어 계속 처리됩니다.",
   "settingsManager.general.modelSwitch": "{{model}}(으)로 변경",
   "settingsManager.general.modelReplacement": "권장 대체 모델: {{model}}",
   "settingsManager.general.outputStyle": "출력 스타일",

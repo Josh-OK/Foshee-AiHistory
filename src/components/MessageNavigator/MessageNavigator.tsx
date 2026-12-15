@@ -1,3 +1,4 @@
+import { hasUnloadedMessages } from "@/utils/pagination";
 import React, { useRef, useCallback, useState, useMemo, useEffect } from "react";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
@@ -446,7 +447,7 @@ export const MessageNavigator: React.FC<MessageNavigatorProps> = ({
           setOpenKeys={setOpenKeys}
           activeTurnKey={activeTurnKey}
           targetMessageUuid={targetMessageUuid ?? null}
-          hasMore={pagination?.hasMore ?? false}
+          hasMore={pagination ? hasUnloadedMessages(pagination) : false}
           totalTurns={realTurnsCount}
           navigateToMessage={navigateToMessage}
           keyboardHelpId={keyboardHelpId}

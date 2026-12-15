@@ -203,6 +203,8 @@
   "settingsManager.general.modelLanguage": "Model & Language",
   "settingsManager.general.modelRetired": "{{model}} was retired by its provider on {{date}}; requests to it will fail.",
   "settingsManager.general.modelRetiring": "{{model}} will be retired by its provider on {{date}}.",
+  "settingsManager.general.modelRetiredRouted": "{{model}} was retired by its provider on {{date}}; its requests now go to {{replacement}} and still work.",
+  "settingsManager.general.modelRetiringRouted": "{{model}} will be retired by its provider on {{date}}; its requests will then go to {{replacement}} and still work.",
   "settingsManager.general.modelSwitch": "Switch to {{model}}",
   "settingsManager.general.modelReplacement": "Recommended replacement: {{model}}",
   "settingsManager.general.outputStyle": "Output Style",

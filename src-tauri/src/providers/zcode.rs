@@ -3,7 +3,7 @@
 //! Z Code keeps the authoritative transcript history in a single SQLite store
 //! at `<home>/.zcode/cli/db/db.sqlite` (WAL). Relevant tables:
 //! - `session(id, directory, title, title_source, task_type, parent_id,
-//!   time_created, time_updated, time_archived)` — `directory` is the session
+//!   time_created, time_updated, time_archived[, time_deleted])` — `directory` is the session
 //!   cwd, `title` a generated/first-input title, epoch-ms timestamps.
 //! - `message(id, session_id, sequence, time_created, data)` — `data` JSON:
 //!   `{role, time:{created,completed}, parentID, modelId, tokens:{...},
@@ -24,6 +24,7 @@
 //! messages (#577), so `billing_total` stats include them and
 //! `conversation_only` does not.
 
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession, TokenUsage};
 use crate::providers::opencode::ChildSession;
 use crate::providers::scan_report::ScanReport;
@@ -54,7 +55,7 @@ fn runtime_base() -> Option<PathBuf> {
     Some(crate::utils::home_dir()?.join(".zcode"))
 }
 
-fn db_path() -> Option<PathBuf> {
+pub(super) fn db_path() -> Option<PathBuf> {
     db_path_reporting(&ScanReport::default())
 }
 
@@ -138,6 +139,47 @@ fn project_name_for(directory: &str) -> String {
         .unwrap_or_else(|| directory.to_string())
 }
 
+/// The `ZCode` 0.18.4 `SqliteSessionStore` retains messages on soft delete.
+/// Match `repositories/sessions.ts::listSessions` before counting or reading
+/// any parts. Both migrations are optional in older databases. Only constant
+/// SQL fragments are used below, never text from a database or a caller.
+#[derive(Clone, Copy)]
+struct SessionSchema {
+    visible: &'static str,
+    has_parent: bool,
+    message_tie: &'static str,
+}
+
+impl SessionSchema {
+    fn inspect(conn: &Connection) -> Result<Self, String> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session') WHERE name = 'parent_id'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('session') WHERE name = 'time_deleted'),
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_purge'),
+                    EXISTS(SELECT 1 FROM pragma_table_list('message') WHERE wr = 1)",
+            [],
+            |row| {
+                let deleted: bool = row.get(1)?;
+                let purge: bool = row.get(2)?;
+                let without_rowid: bool = row.get(3)?;
+                let visible = match (deleted, purge) {
+                    (false, false) => "session",
+                    (true, false) => "(SELECT * FROM session WHERE time_deleted IS NULL)",
+                    (false, true) => "(SELECT * FROM session WHERE NOT EXISTS \
+                        (SELECT 1 FROM session_purge p WHERE p.session_id = session.id))",
+                    (true, true) => "(SELECT * FROM session WHERE time_deleted IS NULL AND NOT EXISTS \
+                        (SELECT 1 FROM session_purge p WHERE p.session_id = session.id))",
+                };
+                Ok(Self {
+                    visible,
+                    has_parent: row.get(0)?,
+                    message_tie: if without_rowid { "m.id" } else { "m.rowid" },
+                })
+            },
+        ).map_err(|e| e.to_string())
+    }
+}
+
 /// Projects (one row per session `directory`) with session/message counts.
 fn scan_projects_conn(conn: &Connection) -> Result<Vec<ClaudeProject>, String> {
     scan_projects_conn_reporting(conn, Path::new(""), &ScanReport::default())
@@ -150,16 +192,17 @@ fn scan_projects_conn_reporting(
 ) -> Result<Vec<ClaudeProject>, String> {
     // One row per directory already: GROUP BY aggregates the counts and
     // `WHERE s.m_cnt > 0` keeps only sessions that would appear when loaded.
+    let sessions = SessionSchema::inspect(conn)?.visible;
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT s.directory, COUNT(*), SUM(m_cnt), MAX(s.time_updated) FROM ( \
                 SELECT s.directory AS directory, s.time_updated AS time_updated, \
                        (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS m_cnt \
-                FROM session s \
+                FROM {sessions} s \
                 WHERE (s.task_type IS NULL OR s.task_type != 'subagent_child') \
                   AND (s.time_archived IS NULL OR s.time_archived = 0) \
-             ) s WHERE s.m_cnt > 0 GROUP BY s.directory",
-        )
+             ) s WHERE s.m_cnt > 0 GROUP BY s.directory"
+        ))
         .map_err(|e| e.to_string())?;
     let mut projects: Vec<ClaudeProject> = stmt
         .query_map([], |row| {
@@ -201,8 +244,18 @@ pub fn load_sessions(
         return Ok(vec![]);
     };
     let directory = project_path.strip_prefix(SCHEME).unwrap_or(project_path);
-    let conn = open_db(&path)?;
-    load_sessions_conn(&conn, directory)
+    let report = ScanReport::default();
+    super::summary_cache::try_read(
+        PROVIDER,
+        Path::new(project_path),
+        || {
+            if !report.is_empty() {
+                return None;
+            }
+            super::message_source::Version::database(path.clone())
+        },
+        || load_sessions_conn_reporting(&open_db(&path)?, directory, &path, &report),
+    )
 }
 
 /// [`load_sessions`], recording in `report` a database, or a row of it,
@@ -221,6 +274,7 @@ pub(crate) fn load_sessions_reporting(
 }
 
 /// Sessions of one Z Code project (`directory`), newest first.
+#[cfg(test)]
 fn load_sessions_conn(conn: &Connection, directory: &str) -> Result<Vec<ClaudeSession>, String> {
     load_sessions_conn_reporting(conn, directory, Path::new(""), &ScanReport::default())
 }
@@ -231,17 +285,18 @@ fn load_sessions_conn_reporting(
     db: &Path,
     report: &ScanReport,
 ) -> Result<Vec<ClaudeSession>, String> {
+    let sessions = SessionSchema::inspect(conn)?.visible;
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT s.id, s.title, s.title_source, s.time_created, s.time_updated, \
                     (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt, \
                     EXISTS(SELECT 1 FROM part p WHERE p.session_id = s.id \
                            AND json_extract(p.data, '$.type') = 'tool') AS has_tool \
-             FROM session s \
+             FROM {sessions} s \
              WHERE s.directory = ?1 \
                AND (s.task_type IS NULL OR s.task_type != 'subagent_child') \
-               AND (s.time_archived IS NULL OR s.time_archived = 0)",
-        )
+               AND (s.time_archived IS NULL OR s.time_archived = 0)"
+        ))
         .map_err(|e| e.to_string())?;
     let project_name = Path::new(directory)
         .file_name()
@@ -323,9 +378,10 @@ fn load_messages_with_subagents_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Vec<ClaudeMessage>, String> {
-    let mut messages = load_messages_conn(conn, session_id)?;
-    for child_id in descendant_subagent_ids(conn, session_id)? {
-        let mut child = load_messages_conn(conn, &child_id)?;
+    let schema = SessionSchema::inspect(conn)?;
+    let mut messages = read_messages(conn, session_id, schema)?;
+    for child_id in descendant_subagent_ids(conn, session_id, schema)? {
+        let mut child = read_messages(conn, &child_id, schema)?;
         for message in &mut child {
             message.is_sidechain = Some(true);
         }
@@ -341,35 +397,30 @@ fn load_messages_with_subagents_conn(
 /// the session itself is excluded even when it sits on such a cycle. A store
 /// without the `parent_id` column has nothing to roll up; any other failure
 /// is returned rather than silently under-counting.
-fn descendant_subagent_ids(conn: &Connection, session_id: &str) -> Result<Vec<String>, String> {
-    if !session_has_parent_id(conn)? {
+fn descendant_subagent_ids(
+    conn: &Connection,
+    session_id: &str,
+    schema: SessionSchema,
+) -> Result<Vec<String>, String> {
+    if !schema.has_parent {
         return Ok(Vec::new());
     }
+    let sessions = schema.visible;
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "WITH RECURSIVE descendants(id) AS ( \
-                 SELECT id FROM session \
-                  WHERE parent_id = ?1 AND task_type = 'subagent_child' \
+                 SELECT id FROM {sessions} WHERE id = ?1 \
                  UNION \
-                 SELECT s.id FROM session s JOIN descendants d ON s.parent_id = d.id \
+                 SELECT s.id FROM {sessions} s JOIN descendants d ON s.parent_id = d.id \
                   WHERE s.task_type = 'subagent_child' \
-             ) SELECT id FROM descendants WHERE id != ?1",
-        )
+             ) SELECT id FROM descendants WHERE id != ?1"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([session_id], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
-}
-
-/// Whether the `session` table has the `parent_id` column (older stores may
-/// predate it).
-fn session_has_parent_id(conn: &Connection) -> Result<bool, String> {
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'parent_id'")
-        .map_err(|e| e.to_string())?;
-    stmt.exists([]).map_err(|e| e.to_string())
 }
 
 /// The subagent runs `session_path` (`zcode://<directory>#<session_id>`)
@@ -391,18 +442,21 @@ fn load_child_sessions_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Vec<ChildSession>, String> {
-    if !session_has_parent_id(conn)? {
+    let schema = SessionSchema::inspect(conn)?;
+    if !schema.has_parent {
         return Ok(Vec::new());
     }
     // Counted like the session list counts a session's messages.
+    let sessions = schema.visible;
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT s.id, s.title, s.time_created, s.time_updated, \
                     (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) \
-             FROM session s \
+             FROM {sessions} s \
              WHERE s.parent_id = ?1 AND s.task_type = 'subagent_child' AND s.id != ?1 \
-             ORDER BY s.time_created, s.id",
-        )
+               AND EXISTS (SELECT 1 FROM {sessions} WHERE id = ?1) \
+             ORDER BY s.time_created, s.id"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([session_id], |row| {
@@ -430,43 +484,64 @@ fn parse_session_path(session_path: &str) -> Result<(String, String), String> {
 
 /// Every viewer-visible message of one session, in `sequence` order.
 fn load_messages_conn(conn: &Connection, session_id: &str) -> Result<Vec<ClaudeMessage>, String> {
+    read_messages(conn, session_id, SessionSchema::inspect(conn)?)
+}
+
+fn read_messages(
+    conn: &Connection,
+    session_id: &str,
+    schema: SessionSchema,
+) -> Result<Vec<ClaudeMessage>, String> {
+    // The viewer omits messages with no visible parts. An ordered inner
+    // join gives us one snapshot and only the current message to buffer.
+    // The writer keeps legacy NULL sequences last. Equal message times use
+    // insertion order, unlike part ties which use the part id.
+    // Older stores can have readable messages without a session header.
+    // Check membership only where ZCode tracks deletion state.
+    let visibility = if schema.visible == "session" {
+        String::new()
+    } else {
+        format!(
+            " AND EXISTS (SELECT 1 FROM {} WHERE id = ?1)",
+            schema.visible
+        )
+    };
+    let message_tie = schema.message_tie;
     let mut stmt = conn
-        .prepare(
-            "SELECT id, time_created, data FROM message \
-             WHERE session_id = ?1 ORDER BY sequence, time_created, id",
-        )
+        .prepare_cached(&format!(
+            "SELECT m.id, m.time_created, m.data, p.data \
+             FROM message AS m JOIN part AS p ON p.message_id = m.id AND p.session_id = m.session_id \
+             WHERE m.session_id = ?1{visibility} \
+             ORDER BY m.sequence IS NULL, m.sequence, m.time_created, {message_tie}, \
+                      p.sequence IS NULL, p.sequence, p.time_created, p.id"
+        ))
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([session_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .collect::<Vec<_>>();
-
-    let mut parts_stmt = conn
-        .prepare(
-            "SELECT data FROM part WHERE message_id = ?1 \
-             ORDER BY sequence, time_created, id",
-        )
-        .map_err(|e| e.to_string())?;
-
+    let mut rows = stmt.query([session_id]).map_err(|e| e.to_string())?;
     let mut messages = Vec::new();
-    for (id, created, data) in rows {
-        let Ok(rec) = serde_json::from_str::<Value>(&data) else {
+    let mut current: Option<(String, i64, Value)> = None;
+    let mut parts = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let text = |col: usize| row.get_ref(col).ok()?.as_str().ok();
+        let json = |col| serde_json::from_str::<Value>(text(col)?).ok();
+        let Some(id) = text(0) else {
             continue;
         };
-        let parts = parts_stmt
-            .query_map([&id], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .filter_map(|p| serde_json::from_str::<Value>(&p).ok())
-            .collect::<Vec<_>>();
-        append_message(&mut messages, session_id, &id, created, &rec, &parts);
+        if current.as_ref().is_none_or(|(prev, _, _)| prev != id) {
+            if let Some((prev, created, data)) = current.take() {
+                append_message(&mut messages, session_id, &prev, created, &data, &parts);
+                parts.clear();
+            }
+            let (Ok(created), Some(data)) = (row.get(1), json(2)) else {
+                continue;
+            };
+            current = Some((id.to_owned(), created, data));
+        }
+        if let Some(part) = json(3) {
+            parts.push(part);
+        }
+    }
+    if let Some((id, created, data)) = current {
+        append_message(&mut messages, session_id, &id, created, &data, &parts);
     }
     Ok(messages)
 }
@@ -605,36 +680,41 @@ fn append_message(
     }
 }
 
-/// Map a Z Code token report to viewer usage (input excludes cache reads).
+/// `ZCode` CLI 0.18.4 preserves provider totals in `toTokenUsageInfo`.
+/// Omnilogue adds five disjoint categories. Only split out both subsets
+/// when the recorded total confirms input + output already covers them.
 fn convert_usage(tokens: &Value) -> TokenUsage {
-    let g = |k: &str| {
-        tokens
-            .get(k)
-            .and_then(Value::as_i64)
-            .map(|n| n.max(0) as u32)
-    };
-    let input = g("input").unwrap_or(0);
-    let cached = tokens
-        .pointer("/cache/read")
-        .and_then(Value::as_i64)
-        .map(|n| n.max(0) as u32);
+    let count = |v: &Value| v.as_i64().map(|n| n.clamp(0, i64::from(u32::MAX)) as u32);
+    let input = tokens.get("input").and_then(count);
+    let output = tokens.get("output").and_then(count);
+    let reasoning = tokens.get("reasoning").and_then(count);
+    let cached = tokens.pointer("/cache/read").and_then(count);
+    let created = tokens.pointer("/cache/write").and_then(count);
+    let inclusive = input.zip(output).is_some_and(|(i, o)| {
+        tokens.get("total").and_then(Value::as_u64) == Some(u64::from(i) + u64::from(o))
+    });
+    // Older rows without an authoritative total treated only cache reads
+    // as part of input, with reasoning and cache creation already separate.
+    let uncached = input.unwrap_or(0).saturating_sub(cached.unwrap_or(0));
     TokenUsage {
-        // Z Code reports input inclusive of the cached subset; keep only the
-        // non-cached part so totals do not double-count cache reads.
-        input_tokens: Some(input.saturating_sub(cached.unwrap_or(0))),
-        output_tokens: g("output"),
-        cache_creation_input_tokens: tokens
-            .pointer("/cache/write")
-            .and_then(Value::as_i64)
-            .map(|n| n.max(0) as u32),
+        input_tokens: Some(if inclusive {
+            uncached.saturating_sub(created.unwrap_or(0))
+        } else {
+            uncached
+        }),
+        output_tokens: if inclusive {
+            output.map(|n| n.saturating_sub(reasoning.unwrap_or(0)))
+        } else {
+            output
+        },
+        cache_creation_input_tokens: created,
         cache_read_input_tokens: cached,
-        reasoning_tokens: g("reasoning"),
+        reasoning_tokens: reasoning,
         service_tier: None,
         ..Default::default()
     }
 }
 
-/// Stringify a tool output that Z Code stores as string or object.
 fn stringify_value(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -657,6 +737,14 @@ fn summarize(text: &str) -> String {
 
 /// Search across all Z Code sessions.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, limit, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let Some(path) = db_path() else {
         return Ok(vec![]);
     };
@@ -664,7 +752,7 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
         return Ok(vec![]);
     }
     let conn = open_db(&path)?;
-    search_conn(&conn, query, limit)
+    search_conn(&conn, query, limit, filters)
 }
 
 /// Candidate-session filter pushed into SQL. Only applied when the query is
@@ -691,22 +779,29 @@ fn like_prefilter_pattern(query: &str) -> Option<String> {
 }
 
 /// Case-insensitive search over all sessions, `limit`-capped.
-fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
+fn search_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
 
     // Narrow to candidate sessions before any JSON parsing: one indexed
     // EXISTS probe per session instead of loading every message and part.
     let pattern = like_prefilter_pattern(query);
+    let schema = SessionSchema::inspect(conn)?;
+    let sessions = schema.visible;
     let mut stmt = conn
-        .prepare(
-            "SELECT id, directory FROM session s \
+        .prepare(&format!(
+            "SELECT id, directory FROM {sessions} s \
              WHERE (task_type IS NULL OR task_type != 'subagent_child') \
                AND (time_archived IS NULL OR time_archived = 0) \
                AND (?1 IS NULL OR EXISTS ( \
                     SELECT 1 FROM part p WHERE p.session_id = s.id \
-                      AND p.data LIKE ?1 ESCAPE '\\'))",
-        )
+                      AND p.data LIKE ?1 ESCAPE '\\'))"
+        ))
         .map_err(|e| e.to_string())?;
     let sessions = stmt
         .query_map(rusqlite::params![pattern], |row| {
@@ -722,9 +817,17 @@ fn search_conn(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Claud
         }
         let project_name = project_name_for(&directory);
         let project_path = project_path_for(&directory);
-        for mut msg in load_messages_conn(conn, &session_id)? {
+        if !filters.matches_project(Some(&project_path), Some(&project_name))
+            || !filters.matches_session(&session_id)
+        {
+            continue;
+        }
+        for mut msg in read_messages(conn, &session_id, schema)? {
             if results.len() >= limit {
                 break;
+            }
+            if !filters.matches_message(&msg) {
+                continue;
             }
             let matched = msg
                 .content
@@ -929,6 +1032,41 @@ mod tests {
     }
 
     #[test]
+    fn transcript_orders_parts_and_skips_unreadable_rows_between_messages() {
+        let conn = test_db();
+        for (id, seq) in [("late", 5), ("early", 1), ("empty", 2)] {
+            insert_message(&conn, id, "s", seq, r#"{"role":"user"}"#);
+        }
+        insert_message(&conn, "bad", "s", 3, "bad JSON");
+        insert_message(&conn, "foreign", "t", 0, r#"{"role":"user"}"#);
+        for (id, msg, seq) in [
+            ("last", "late", 0),
+            ("second", "early", 2),
+            ("first", "early", 2),
+            ("start", "early", 0),
+            ("ignored", "bad", 0),
+            ("other", "foreign", 0),
+        ] {
+            let text = json!({"type":"text","text":id});
+            insert_part(&conn, id, msg, "s", seq, &text.to_string());
+        }
+        insert_part(&conn, "broken", "early", "s", 1, "{");
+        let msgs = load_messages_conn(&conn, "s").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].uuid, "early");
+        assert_eq!(
+            msgs[0].content,
+            Some(json!([
+                {"type":"text","text":"start"},
+                {"type":"text","text":"first"},
+                {"type":"text","text":"second"}
+            ]))
+        );
+        assert_eq!(msgs[1].uuid, "late");
+        assert_eq!(msgs[1].content.as_ref().unwrap()[0]["text"], "last");
+    }
+
+    #[test]
     fn load_messages_splits_tool_call_and_result() {
         let conn = test_db();
         seed(&conn);
@@ -1044,7 +1182,7 @@ mod tests {
         seed(&conn);
         // "login" matches the "why does LOGIN fail?" text case-insensitively
         // via the SQL prefilter plus the Rust matcher.
-        let hits = search_conn(&conn, "login", 10).unwrap();
+        let hits = search_conn(&conn, "login", 10, &SearchFilters::unrestricted()).unwrap();
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|m| m.provider.as_deref() == Some("zcode")));
     }
@@ -1078,7 +1216,7 @@ mod tests {
         let b = path_of("/work/client-b/app");
         assert_ne!(a, b);
 
-        let hits = search_conn(&conn, "needle", 10).unwrap();
+        let hits = search_conn(&conn, "needle", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 2);
         for hit in &hits {
             let text = hit.content.as_ref().unwrap().to_string();
@@ -1108,7 +1246,7 @@ mod tests {
             r#"{"type":"text","text":"查看登录问题"}"#,
         );
         // Non-ASCII bypasses the LIKE prefilter and still matches.
-        let hits = search_conn(&conn, "登录", 10).unwrap();
+        let hits = search_conn(&conn, "登录", 10, &SearchFilters::unrestricted()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-2");
     }
@@ -1134,7 +1272,9 @@ mod tests {
         let conn = test_db();
         seed(&conn);
         // No content anywhere contains a literal '%'.
-        assert!(search_conn(&conn, "%", 10).unwrap().is_empty());
+        assert!(search_conn(&conn, "%", 10, &SearchFilters::unrestricted())
+            .unwrap()
+            .is_empty());
     }
 
     fn insert_child_session(conn: &Connection, id: &str, parent: &str, task_type: &str) {
@@ -1219,13 +1359,13 @@ mod tests {
         // b and c now point at each other; neither is reachable from a, and the
         // query must still return.
         assert_eq!(
-            descendant_subagent_ids(&conn, "a").unwrap(),
+            descendant_subagent_ids(&conn, "a", SessionSchema::inspect(&conn).unwrap()).unwrap(),
             Vec::<String>::new()
         );
         // The session itself is on the cycle but must never be its own
         // descendant, or its messages would be counted twice.
         assert_eq!(
-            descendant_subagent_ids(&conn, "b").unwrap(),
+            descendant_subagent_ids(&conn, "b", SessionSchema::inspect(&conn).unwrap()).unwrap(),
             vec!["c".to_string()]
         );
     }
@@ -1251,7 +1391,10 @@ mod tests {
         insert_session(&conn, "parent", "/Users/jack/proj", "main", "interactive");
         conn.execute_batch("ALTER TABLE session RENAME COLUMN task_type TO kind")
             .unwrap();
-        assert!(descendant_subagent_ids(&conn, "parent").is_err());
+        assert!(
+            descendant_subagent_ids(&conn, "parent", SessionSchema::inspect(&conn).unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -1504,6 +1647,150 @@ mod tests {
         assert_eq!(projects[0].session_count, 3);
         let sessions = load_sessions_conn(&conn, "/Users/jack/proj").unwrap();
         assert_eq!(sessions.len(), 3);
+    }
+
+    #[test]
+    fn upstream_totals_include_reasoning_and_cache_creation_only_once() {
+        // ZCode CLI 0.18.4, toTokenUsageInfo + SqliteSessionStore.saveMessage.
+        let conn = test_db();
+        insert_session(&conn, "active", "/work", "main", "interactive");
+        insert_message(
+            &conn,
+            "reply",
+            "active",
+            0,
+            r#"{"role":"assistant","tokens":{
+            "total":40,"input":31,"output":9,"reasoning":2,"cache":{"read":7,"write":3}
+        }}"#,
+        );
+        insert_part(
+            &conn,
+            "block",
+            "reply",
+            "active",
+            0,
+            r#"{"type":"text","text":"answer"}"#,
+        );
+        let messages = load_messages_conn(&conn, "active").unwrap();
+        let usage = messages[0].usage.as_ref().unwrap();
+        assert_eq!(usage.input_tokens, Some(21));
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(usage.reasoning_tokens, Some(2));
+        assert_eq!(usage.cache_creation_input_tokens, Some(3));
+        assert_eq!(usage.cache_read_input_tokens, Some(7));
+        // Some older messages have no total or report the detailed parts separately.
+        for total in [Value::Null, json!(45)] {
+            let old = convert_usage(
+                &json!({"total":total,"input":31,"output":9,"reasoning":2,"cache":{"read":7,"write":3}}),
+            );
+            assert_eq!(old.input_tokens, Some(24));
+            assert_eq!(old.output_tokens, Some(9));
+        }
+    }
+
+    #[test]
+    fn removed_sessions_cannot_reappear_in_counts_search_or_subagent_usage() {
+        for (field, marker) in [(true, false), (false, true), (true, true)] {
+            let conn = test_db();
+            for id in ["active", "gone"] {
+                insert_session(&conn, id, "/work", id, "interactive");
+                assistant_with_tokens(&conn, id, id, 10, 3);
+            }
+            for (id, owner) in [
+                ("child", "active"),
+                ("under-removed", "gone"),
+                ("grandchild", "child"),
+            ] {
+                insert_child_session(&conn, id, owner, "subagent_child");
+                assistant_with_tokens(&conn, id, id, 20, 4);
+            }
+            if field {
+                conn.execute_batch(
+                    "ALTER TABLE session ADD COLUMN time_deleted INTEGER;
+                    UPDATE session SET time_deleted = 1000 WHERE id IN ('gone','child');",
+                )
+                .unwrap();
+            }
+            if marker {
+                conn.execute_batch(
+                    "CREATE TABLE session_purge(session_id TEXT PRIMARY KEY, state TEXT);
+                    INSERT INTO session_purge VALUES ('gone','deleting'),('child','deleted');",
+                )
+                .unwrap();
+            }
+            let projects = scan_projects_conn(&conn).unwrap();
+            assert_eq!(projects.len(), 1);
+            assert_eq!(projects[0].session_count, 1);
+            let listed = load_sessions_conn(&conn, "/work").unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].actual_session_id, "active");
+            let hits = search_conn(&conn, "ok", 10, &SearchFilters::unrestricted()).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].uuid, "active");
+            assert!(load_messages_conn(&conn, "gone").unwrap().is_empty());
+            assert!(load_messages_with_subagents_conn(&conn, "gone")
+                .unwrap()
+                .is_empty());
+            assert!(load_child_sessions_conn(&conn, "gone").unwrap().is_empty());
+            assert!(load_child_sessions_conn(&conn, "active")
+                .unwrap()
+                .is_empty());
+            let messages = load_messages_with_subagents_conn(&conn, "active").unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].uuid, "active");
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM message", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn message_primary_keys_break_ties_in_stores_without_rowids() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&TEST_SCHEMA.replace(
+            "sequence integer\n            );\n            CREATE TABLE part",
+            "sequence integer\n            ) WITHOUT ROWID;\n            CREATE TABLE part",
+        ))
+        .unwrap();
+        insert_session(&conn, "s", "/work", "main", "interactive");
+        assistant_with_tokens(&conn, "z", "s", 10, 3);
+        assistant_with_tokens(&conn, "a", "s", 10, 3);
+        let messages = load_messages_conn(&conn, "s").unwrap();
+        assert_eq!(messages[0].uuid, "a");
+        assert_eq!(messages[1].uuid, "z");
+    }
+
+    #[test]
+    fn legacy_null_sequences_follow_ordered_rows_and_equal_times_keep_insertion_order() {
+        let conn = test_db();
+        insert_session(&conn, "s", "/work", "main", "interactive");
+        for id in ["z", "a", "last"] {
+            insert_message(&conn, id, "s", 0, r#"{"role":"assistant"}"#);
+            insert_part(&conn, id, id, "s", 0, r#"{"type":"text","text":"start"}"#);
+        }
+        insert_part(
+            &conn,
+            "late",
+            "z",
+            "s",
+            1,
+            r#"{"type":"text","text":"end"}"#,
+        );
+        conn.execute_batch(
+            "UPDATE message SET sequence=NULL WHERE id='last';
+                            UPDATE part SET sequence=NULL WHERE id='late';",
+        )
+        .unwrap();
+        let rows = load_messages_conn(&conn, "s").unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.uuid.as_str()).collect::<Vec<_>>(),
+            ["z", "a", "last"]
+        );
+        let blocks = rows[0].content.as_ref().unwrap();
+        assert_eq!(blocks[0]["text"], "start");
+        assert_eq!(blocks[1]["text"], "end");
     }
 
     #[test]

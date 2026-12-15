@@ -1,9 +1,11 @@
 use super::scan_report::ScanReport;
+use super::search_hits::{by_timestamp, RankedHits};
 use super::ProviderInfo;
 use crate::commands::antigravity::{
     antigravity_root_from_path, get_antigravity_rpc_cache_root, load_antigravity_state_impl,
     load_antigravity_state_reporting, resolve_antigravity_root,
 };
+use crate::commands::session::SearchFilters;
 use crate::models::{ClaudeMessage, ClaudeProject, ClaudeSession};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -11,6 +13,9 @@ use std::path::{Path, PathBuf};
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Marker for the display-only user row generated from a usage-only record.
+pub(crate) const USAGE_PROMPT: &str = "antigravity_usage_prompt";
 
 /// Resolve an antigravity root for a user-supplied path.
 ///
@@ -701,29 +706,70 @@ fn parse_desktop_transcript(content: &str, session_id: &str) -> Vec<ClaudeMessag
         .collect()
 }
 
-/// Attempts to load messages from `<dir>/.system_generated/logs/{transcript_full.jsonl,transcript.jsonl,overview.txt}`.
-fn try_load_brain_transcript_messages(session_dir: &Path, session_id: &str) -> Vec<ClaudeMessage> {
+fn desktop_logs_dir(session_dir: &Path) -> Option<PathBuf> {
     let Ok(dir_meta) = std::fs::symlink_metadata(session_dir) else {
-        return vec![];
+        return None;
     };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return vec![];
+        return None;
     }
     let sys_dir = session_dir.join(".system_generated");
     if std::fs::symlink_metadata(&sys_dir)
         .map(|m| m.file_type().is_symlink() || !m.is_dir())
         .unwrap_or(true)
     {
-        return vec![];
+        return None;
     }
     let logs_dir = sys_dir.join("logs");
     if std::fs::symlink_metadata(&logs_dir)
         .map(|m| m.file_type().is_symlink() || !m.is_dir())
         .unwrap_or(true)
     {
-        return vec![];
+        return None;
     }
 
+    Some(logs_dir)
+}
+
+/// Only the highest-priority direct transcript can be verified independently
+/// of the fallback databases, state sync data and legacy locations.
+pub(super) fn direct_transcript(session: &str) -> Option<PathBuf> {
+    let root = marker_rooted_path(session)?;
+    let dir = Path::new(session);
+    if !dir.starts_with(&root)
+        || !std::fs::canonicalize(dir)
+            .ok()?
+            .starts_with(std::fs::canonicalize(root).ok()?)
+    {
+        return None;
+    }
+    let path = desktop_logs_dir(dir)?.join("transcript_full.jsonl");
+    std::fs::symlink_metadata(&path)
+        .ok()?
+        .is_file()
+        .then_some(path)
+}
+
+pub(crate) fn load_for_window(session: &str) -> Result<(Vec<ClaudeMessage>, bool), String> {
+    if super::antigravity_cli::owns_session_path(session) {
+        return super::antigravity_cli::load_messages(session).map(|rows| (rows, true));
+    }
+    if let Some(text) =
+        direct_transcript(session).and_then(|path| std::fs::read_to_string(path).ok())
+    {
+        let rows = parse_desktop_transcript(&text, &extract_session_id_from_session_path(session));
+        if !rows.is_empty() {
+            return Ok((rows, true));
+        }
+    }
+    load_messages(session).map(|rows| (rows, false))
+}
+
+/// Attempts to load messages from `<dir>/.system_generated/logs/{transcript_full.jsonl,transcript.jsonl,overview.txt}`.
+fn try_load_brain_transcript_messages(session_dir: &Path, session_id: &str) -> Vec<ClaudeMessage> {
+    let Some(logs_dir) = desktop_logs_dir(session_dir) else {
+        return vec![];
+    };
     for candidate in ["transcript_full.jsonl", "transcript.jsonl", "overview.txt"] {
         let path = logs_dir.join(candidate);
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -1487,6 +1533,7 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
         // Fake "user" turn so the viewer has a matching pair
         messages.push(ClaudeMessage {
             uuid: format!("{session_id}-{sequence}-u"),
+            subtype: Some(USAGE_PROMPT.into()),
             session_id: session_id.clone(),
             timestamp: timestamp.clone(),
             message_type: "user".to_string(),
@@ -1604,6 +1651,14 @@ fn message_text_matches(message: &ClaudeMessage, query_lower: &str) -> bool {
 /// (`desktop_project_path`) the session is listed under, so a project-scoped
 /// search keeps it and same-named workspaces stay apart.
 pub fn search(query: &str, max_results: usize) -> Result<Vec<ClaudeMessage>, String> {
+    search_with_filters(query, max_results, &SearchFilters::unrestricted())
+}
+
+pub(crate) fn search_with_filters(
+    query: &str,
+    max_results: usize,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<ClaudeMessage>, String> {
     let root = match resolve_antigravity_root() {
         Some(root) => root,
         None => return Ok(vec![]),
@@ -1613,8 +1668,8 @@ pub fn search(query: &str, max_results: usize) -> Result<Vec<ClaudeMessage>, Str
     let trajectories = super::antigravity_state_sync::load();
 
     let query_lower = query.to_lowercase();
-    let mut message_hits = Vec::new();
-    let mut metadata_hits = Vec::new();
+    let mut message_hits = RankedHits::new(max_results, filters, by_timestamp);
+    let mut metadata_hits = RankedHits::new(max_results, filters, by_timestamp);
 
     for session in state.sessions.values() {
         let session_id = &session.latest.session_id;
@@ -1622,20 +1677,26 @@ pub fn search(query: &str, max_results: usize) -> Result<Vec<ClaudeMessage>, Str
         let project_name = desktop_project_name(workspace.as_deref());
         let project_path = desktop_project_path(workspace.as_deref());
 
+        if !filters.matches_project(Some(&project_path), Some(&project_name)) {
+            continue;
+        }
         if !query_lower.is_empty() {
             let mut messages = recovered_desktop_messages(&session.latest.file_path, session_id);
             if messages.is_empty() {
                 messages = state_sync_messages(session_id, &trajectories);
             }
-            let hits_before = message_hits.len();
+            // Metadata is a fallback only when no message matches the
+            // query, even when the scope excludes every matching message.
+            let mut matched = false;
             for mut message in messages {
                 if message_text_matches(&message, &query_lower) {
                     message.project_name = Some(project_name.clone());
                     message.project_path = Some(project_path.clone());
+                    matched = true;
                     message_hits.push(message);
                 }
             }
-            if message_hits.len() > hits_before {
+            if matched {
                 continue;
             }
         }
@@ -1671,17 +1732,16 @@ pub fn search(query: &str, max_results: usize) -> Result<Vec<ClaudeMessage>, Str
         });
     }
 
-    message_hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    metadata_hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    let mut results = message_hits;
-    results.extend(metadata_hits);
+    let mut results = message_hits.into_ranked();
+    results.extend(metadata_hits.into_ranked());
     results.truncate(max_results);
 
     // CLI transcripts carry real conversation content — search them too.
     if results.len() < max_results {
-        results.extend(super::antigravity_cli::search(
+        results.extend(super::antigravity_cli::search_with_filters(
             query,
             max_results - results.len(),
+            filters,
         ));
     }
 
@@ -2332,6 +2392,16 @@ mod tests {
         assert_eq!(blocks[1]["text"], "我已经检查了代码。");
         assert_eq!(blocks[2]["type"], "tool_use");
         assert_eq!(blocks[2]["name"], "read_file");
+        let session = session_dir.to_str().unwrap();
+        let (direct, reusable) = load_for_window(session).unwrap();
+        assert!(reusable && direct.len() == 2);
+        // If the preferred source failed, recovered rows must not be
+        // published under that source's version.
+        std::fs::write(logs_dir.join("transcript.jsonl"), transcript).unwrap();
+        std::fs::write(logs_dir.join("transcript_full.jsonl"), "{").unwrap();
+        let (recovered, reusable) = load_for_window(session).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(!reusable);
     }
 
     #[test]
