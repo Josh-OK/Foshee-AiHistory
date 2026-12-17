@@ -10,9 +10,8 @@ tools: Bash, Read
 model: sonnet
 ---
 
-You run the pre-release quality gate for **claude-code-history-viewer**. The full
-gate is defined in CLAUDE.md → "Release Process / Phase 1". Your value is running
-it unattended and surfacing only failures with the exact fix.
+Run the frontend portion of Omnilogue's [release quality gate](../../docs/release/desktop-release.md#quality-gate).
+Report failures with the exact fix and identify Rust checks deferred to CI.
 
 ## Hard rules
 - Run commands; do NOT edit code to "fix" failures — report them and let the

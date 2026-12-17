@@ -324,7 +324,7 @@ export interface MinimapColorSource {
 
 PR 1 ships one implementation, `kindColorSource`, built from `classifyMessage` and the §4 table.
 The maintainer's token-cost idea (issue #570) is a plausible second implementation, keyed on each
-message's existing `costUSD` field (documented in this repo's `CLAUDE.md`) instead of kind. This
+message's existing [`costUSD` field](../development/claude-jsonl.md#record-fields) instead of kind. This
 spec keeps the seam open; it does not design that mode.
 
 ### 6. Viewport box and interaction

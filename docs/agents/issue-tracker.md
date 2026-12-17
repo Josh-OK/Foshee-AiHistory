@@ -1,7 +1,6 @@
 # Issue tracker: GitHub
 
-Repo: **`jhlee0409/claude-code-history-viewer`**.
-Issues and PRDs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
+Track issues and PRDs in [jhlee0409/omnilogue](https://github.com/jhlee0409/omnilogue/issues). Use the `gh` CLI for all operations.
 
 ## Conventions
 
@@ -17,7 +16,7 @@ Infer the repo from `git remote -v` — `gh` does this automatically when run in
 
 ## Branch policy for related PRs
 
-When a skill creates or proposes a PR linked to an issue, **the base branch MUST be `develop`, never `main`**. See `CLAUDE.md` → "Branch Strategy" — `main` is release-only and only receives merges from `develop` at release time. PRs targeted at `main` will fail review.
+Target **`develop`** for issue-related PRs. The [branch strategy](../../CLAUDE.md#branch-strategy) reserves `main` for releases.
 
 ## Comment language (repo convention)
 
