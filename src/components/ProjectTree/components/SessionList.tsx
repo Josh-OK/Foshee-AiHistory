@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Input } from "@/components/ui/input";
 import {
   matchesEntrypointFilter,
+  normalizeEntrypoint,
   ENTRYPOINT_FILTER_OPTIONS,
   ENTRYPOINT_FILTER_LABEL_KEYS,
 } from "@/utils/entrypoint";
@@ -106,6 +107,8 @@ interface SessionListControlsProps {
   onToggleSortOrder: () => void;
   sessionEntrypointFilter: SessionEntrypointFilter;
   onEntrypointFilterChange: (filter: SessionEntrypointFilter) => void;
+  /** Source options worth showing for this list (All + the sources present). */
+  entrypointFilterOptions: SessionEntrypointFilter[];
   isSelectionMode: boolean;
   onToggleSelectionMode: () => void;
 }
@@ -122,6 +125,7 @@ const SessionListControls: React.FC<SessionListControlsProps> = ({
   onToggleSortOrder,
   sessionEntrypointFilter,
   onEntrypointFilterChange,
+  entrypointFilterOptions,
   isSelectionMode,
   onToggleSelectionMode,
 }) => {
@@ -193,36 +197,38 @@ const SessionListControls: React.FC<SessionListControlsProps> = ({
         </button>
       </div>
 
-      {/* Source (entrypoint) segmented filter */}
-      <div className="flex items-center gap-1.5">
-        <span className="text-caption text-muted-foreground shrink-0">
-          {t("session.filter.source.label")}
-        </span>
-        <div
-          className="flex items-center gap-0.5 flex-wrap"
-          role="group"
-          aria-label={t("session.filter.source.label")}
-        >
-          {ENTRYPOINT_FILTER_OPTIONS.map((option) => {
-            const isActive = sessionEntrypointFilter === option;
-            return (
-              <button
-                key={option}
-                onClick={() => onEntrypointFilterChange(option)}
-                aria-pressed={isActive}
-                className={cn(
-                  "px-1.5 py-0.5 rounded text-caption font-medium transition-colors",
-                  isActive
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-muted/50"
-                )}
-              >
-                {t(ENTRYPOINT_FILTER_LABEL_KEYS[option])}
-              </button>
-            );
-          })}
+      {/* Source (entrypoint) segmented filter — only the sources present */}
+      {entrypointFilterOptions.length > 1 && (
+        <div className="flex items-center gap-1.5">
+          <span className="text-caption text-muted-foreground shrink-0">
+            {t("session.filter.source.label")}
+          </span>
+          <div
+            className="flex items-center gap-0.5 flex-wrap"
+            role="group"
+            aria-label={t("session.filter.source.label")}
+          >
+            {entrypointFilterOptions.map((option) => {
+              const isActive = sessionEntrypointFilter === option;
+              return (
+                <button
+                  key={option}
+                  onClick={() => onEntrypointFilterChange(option)}
+                  aria-pressed={isActive}
+                  className={cn(
+                    "px-1.5 py-0.5 rounded text-caption font-medium transition-colors",
+                    isActive
+                      ? "bg-accent text-accent-foreground"
+                      : "text-muted-foreground hover:bg-muted/50"
+                  )}
+                >
+                  {t(ENTRYPOINT_FILTER_LABEL_KEYS[option])}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };
@@ -305,6 +311,19 @@ export const SessionList: React.FC<SessionListProps> = ({
 
   // Show controls only if we have enough sessions
   const showControls = tree.roots.length >= SESSION_CONTROLS_MIN || sessionsTotal >= SESSION_CONTROLS_MIN;
+
+  // Source filter offers "All" plus only the sources present in this list, so
+  // a Claude project never shows Hermes transports (and vice versa).
+  const entrypointFilterOptions = useMemo(() => {
+    const present = new Set<string>();
+    for (const session of sessions) {
+      const category = normalizeEntrypoint(session.entrypoint);
+      if (category) present.add(category);
+    }
+    return ENTRYPOINT_FILTER_OPTIONS.filter(
+      (option) => option === "all" || present.has(option)
+    );
+  }, [sessions]);
 
   // Ordered IDs of the currently visible (filtered + sorted) sessions — the
   // basis for Shift range selection and "Select all".
@@ -397,6 +416,7 @@ export const SessionList: React.FC<SessionListProps> = ({
       onToggleSortOrder={handleToggleSortOrder}
       sessionEntrypointFilter={sessionEntrypointFilter}
       onEntrypointFilterChange={setSessionEntrypointFilter}
+      entrypointFilterOptions={entrypointFilterOptions}
       isSelectionMode={isSelectionMode}
       onToggleSelectionMode={toggleSessionSelectionMode}
     />

@@ -32,6 +32,23 @@ export function folderKey(path: string): string {
 }
 
 /**
+ * Parent project path for providers that nest projects: a Hermes work folder
+ * (`hermes://<store>::dir:<folder>`) sits under its profile row
+ * (`hermes://<store>::all`). `null` for top-level projects.
+ */
+export function getParentProjectPath(project: {
+  path: string;
+  provider?: string | null;
+}): string | null {
+  if (project.provider !== "hermes") return null;
+  if (!project.path.startsWith("hermes://")) return null;
+  const dirMarker = "::dir:";
+  const markerAt = project.path.indexOf(dirMarker);
+  if (markerAt === -1) return null;
+  return `${project.path.slice(0, markerAt)}::all`;
+}
+
+/**
  * A project can remain browsable even when its last-known working directory
  * has been removed (for example, an ephemeral Git worktree).
  */

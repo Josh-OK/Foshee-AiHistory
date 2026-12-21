@@ -24,8 +24,12 @@
 //! the retained context as `active = 1`; only live rows are read, and rows
 //! Hermes itself never paints (`display_kind = 'hidden'`) are skipped.
 //!
-//! Projects group sessions by `cwd`, falling back to `git_repo_root`; gateway,
-//! cron and other sessions without a workspace go to one bucket per `source`.
+//! Projects are one row per profile — the agent row — plus one nested row per
+//! genuine workspace folder (`cwd`, else `git_repo_root`). Transports
+//! (`api_server`, `discord`, `cron`, `subagent`, ...) are not projects: they
+//! travel on each session as its `entrypoint`, and incidental working
+//! directories (the user's home, temp dirs, the Hermes root and its profile
+//! caches/kanban workspaces) stay on the agent row.
 //! Session token totals and cost come from the `sessions` row and are
 //! attached to the last assistant message (per-message `token_count` is used
 //! only when a session has no totals), so a session is never counted twice.
@@ -65,7 +69,11 @@ const STORE_SEP: &str = "::";
 /// Separates the project path from the session id in a session path.
 const SESSION_SEP: char = '#';
 const GROUP_DIR_PREFIX: &str = "dir:";
-const GROUP_SOURCE_PREFIX: &str = "source:";
+/// Group key of the whole-store project: `hermes://<store>::all`.
+const GROUP_PROFILE_KEY: &str = "all";
+/// Legacy bucket prefix. A bucket (`source:<name>`) is now the store's profile
+/// row, so older links, saved tabs and bookmarks still resolve.
+const LEGACY_GROUP_SOURCE_PREFIX: &str = "source:";
 const SUMMARY_MAX_CHARS: usize = 80;
 
 // ============================================================================
@@ -244,43 +252,105 @@ pub fn get_base_path() -> Option<String> {
 /// How sessions are grouped into projects within one store.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
-    /// Workspace directory (`cwd`, else `git_repo_root`).
+    /// The whole store: the profile (agent) row. Holds the sessions that ran
+    /// in no genuine workspace folder.
+    Profile,
+    /// A genuine workspace directory (`cwd`, else `git_repo_root`); the row is
+    /// nested under the store's profile row by the viewer.
     Dir(String),
-    /// No workspace recorded: one bucket per `sessions.source`.
-    Source(String),
 }
 
 impl Group {
-    fn from_row(dir: Option<String>, source: Option<String>) -> Self {
-        match dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()) {
-            Some(dir) => Self::Dir(dir),
-            None => Self::Source(
-                source
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "unknown".to_string()),
-            ),
-        }
+    /// A session belongs to its workspace folder when that qualifies as a
+    /// project directory, else to the store's profile row. A blank `cwd`
+    /// falls through to `git_repo_root`.
+    fn from_row(cwd: Option<String>, repo_root: Option<String>) -> Self {
+        cwd.as_deref()
+            .and_then(project_dir)
+            .or_else(|| repo_root.as_deref().and_then(project_dir))
+            .map_or(Self::Profile, Self::Dir)
     }
 
     fn encode(&self) -> String {
         match self {
+            Self::Profile => GROUP_PROFILE_KEY.to_string(),
             Self::Dir(dir) => format!("{GROUP_DIR_PREFIX}{dir}"),
-            Self::Source(source) => format!("{GROUP_SOURCE_PREFIX}{source}"),
         }
     }
 
     fn decode(raw: &str) -> Option<Self> {
-        if let Some(dir) = raw.strip_prefix(GROUP_DIR_PREFIX) {
-            return (!dir.is_empty()).then(|| Self::Dir(dir.to_string()));
+        if raw == GROUP_PROFILE_KEY {
+            return Some(Self::Profile);
         }
-        raw.strip_prefix(GROUP_SOURCE_PREFIX)
-            .filter(|s| !s.is_empty())
-            .map(|s| Self::Source(s.to_string()))
+        if let Some(bucket) = raw.strip_prefix(LEGACY_GROUP_SOURCE_PREFIX) {
+            // Old source buckets are the profile row now.
+            return (!bucket.is_empty()).then_some(Self::Profile);
+        }
+        raw.strip_prefix(GROUP_DIR_PREFIX)
+            .filter(|d| !d.is_empty())
+            .map(|d| Self::Dir(d.to_string()))
     }
 }
 
-/// `hermes://<store>::dir:<path>` or `hermes://<store>::source:<source>`.
+/// The workspace folder a session ran in, or `None` when the recorded
+/// directory is incidental rather than a project: the user's home (or an
+/// ancestor of it), temporary directories, the Hermes root and everything
+/// under it except a profile's own `home/<project>` folders. Relative paths
+/// and filesystem roots are never projects.
+fn project_dir(raw: &str) -> Option<String> {
+    let home = crate::utils::home_dir();
+    let root = hermes_root();
+    project_dir_in(raw, home.as_deref(), root.as_deref())
+}
+
+fn project_dir_in(raw: &str, home: Option<&Path>, hermes_root: Option<&Path>) -> Option<String> {
+    let dir = raw.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let dir = dir.trim_end_matches(['/', '\\']);
+    if dir.is_empty() {
+        return None;
+    }
+    let path = Path::new(dir);
+    // Unix-style absolute paths count on every platform: Hermes stores the
+    // same strings on all hosts and tests use POSIX paths.
+    if !(path.is_absolute() || dir.starts_with('/')) || path.parent().is_none() {
+        return None;
+    }
+    if let Some(home) = home {
+        // The home directory itself (and its ancestors, e.g. `/home`) is not
+        // a project; folders inside home are.
+        if path == home || home.starts_with(path) {
+            return None;
+        }
+    }
+    let temp_roots: Vec<PathBuf> = std::iter::once(std::env::temp_dir())
+        .chain(["/tmp", "/private/tmp", "/var/tmp"].map(PathBuf::from))
+        .collect();
+    if temp_roots.iter().any(|temp| path.starts_with(temp)) {
+        return None;
+    }
+    if let Some(root) = hermes_root {
+        if path.starts_with(root) {
+            // `<root>/profiles/<name>/home/<project>` is a profile's own
+            // workspace; everything else under the root is scaffolding
+            // (profile caches, scratch, kanban workspaces).
+            let rel: Vec<_> = match path.strip_prefix(root) {
+                Ok(rel) => rel.components().collect(),
+                Err(_) => return None,
+            };
+            let profile_home =
+                rel.len() >= 4 && rel[0].as_os_str() == "profiles" && rel[2].as_os_str() == "home";
+            if !profile_home {
+                return None;
+            }
+        }
+    }
+    Some(dir.to_string())
+}
+
+/// `hermes://<store>::all` or `hermes://<store>::dir:<path>`.
 fn project_path(store: &str, group: &Group) -> String {
     format!("{SCHEME}{store}{STORE_SEP}{}", group.encode())
 }
@@ -333,10 +403,14 @@ fn parse_session_path(path: &str) -> Result<SessionRef, String> {
     })
 }
 
-/// Display name for a project: the folder name (or `Hermes (<source>)` for a
-/// bucket), suffixed with the profile name for profile stores.
+/// Display name for a project: the profile name for the agent row (the store
+/// key without its `profile.` prefix), the folder name for a work folder.
 fn project_display_name(store: &str, group: &Group) -> String {
-    let base = match group {
+    match group {
+        Group::Profile => store
+            .strip_prefix(PROFILE_STORE_PREFIX)
+            .unwrap_or(store)
+            .to_string(),
         Group::Dir(dir) => dir
             .trim_end_matches(['/', '\\'])
             .rsplit(['/', '\\'])
@@ -344,11 +418,6 @@ fn project_display_name(store: &str, group: &Group) -> String {
             .filter(|n| !n.is_empty())
             .unwrap_or(dir)
             .to_string(),
-        Group::Source(source) => format!("Hermes ({source})"),
-    };
-    match store.strip_prefix(PROFILE_STORE_PREFIX) {
-        Some(profile) => format!("{base} ({profile})"),
-        None => base,
     }
 }
 
@@ -418,15 +487,6 @@ impl Schema {
         } else {
             "NULL".to_string()
         }
-    }
-
-    /// The project directory of a session: `cwd`, else `git_repo_root`.
-    fn group_dir_expr(&self) -> String {
-        format!(
-            "COALESCE(NULLIF(TRIM({}), ''), NULLIF(TRIM({}), ''))",
-            self.s("cwd"),
-            self.s("git_repo_root")
-        )
     }
 
     /// Row filter for messages the viewer shows (alias `m`): live rows only
@@ -528,6 +588,9 @@ fn summarize(text: &str) -> String {
 struct SessionSummaryRow {
     id: String,
     group: Group,
+    /// `sessions.source` — the transport that started the session; the
+    /// viewer shows it as the session's entrypoint badge/filter.
+    source: Option<String>,
     title: Option<String>,
     first_user: Option<String>,
     started_at: f64,
@@ -536,29 +599,15 @@ struct SessionSummaryRow {
     has_tool_use: bool,
 }
 
-/// Per-session rows for one store, optionally narrowed to one group.
-fn session_rows(
-    conn: &Connection,
-    schema: &Schema,
-    group: Option<&Group>,
-) -> Result<Vec<SessionSummaryRow>, String> {
+/// Per-session rows for one store. The grouping column is classified here
+/// (not in SQL) because whether a directory is a project depends on the
+/// user's home and the Hermes root, not just the column value.
+fn session_rows(conn: &Connection, schema: &Schema) -> Result<Vec<SessionSummaryRow>, String> {
     let vis = schema.visible();
-    let dir = schema.group_dir_expr();
     let tool_calls = schema.m("tool_calls");
-    let (filter, param) = match group {
-        None => (String::new(), None),
-        Some(Group::Dir(d)) => (format!("WHERE {dir} = ?1"), Some(d.clone())),
-        Some(Group::Source(s)) => (
-            format!(
-                "WHERE {dir} IS NULL AND COALESCE(NULLIF(TRIM({}), ''), 'unknown') = ?1",
-                schema.s("source")
-            ),
-            Some(s.clone()),
-        ),
-    };
     let sql = format!(
         "SELECT * FROM ( \
-            SELECT s.id, {dir} AS dir, {source} AS source, {title} AS title, \
+            SELECT s.id, {cwd} AS cwd, {repo} AS repo, {source} AS source, {title} AS title, \
                    s.started_at, {ended} AS ended_at, \
                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id{vis}) AS cnt, \
                    (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id{vis}) AS last_ts, \
@@ -567,37 +616,38 @@ fn session_rows(
                    (SELECT {content} FROM messages m WHERE m.session_id = s.id{vis} \
                           AND m.role = 'user' AND COALESCE(TRIM({content}), '') <> '' \
                           ORDER BY m.timestamp, m.rowid LIMIT 1) AS first_user \
-            FROM sessions s {filter} \
+            FROM sessions s \
          ) WHERE cnt > 0",
         content = schema.m("content"),
+        cwd = schema.s("cwd"),
+        repo = schema.s("git_repo_root"),
         source = schema.s("source"),
         title = schema.s("title"),
         ended = schema.s("ended_at"),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let map_row = |row: &Row<'_>| {
-        let started_at = col_f64(row, 4).unwrap_or(0.0);
-        let last_at = col_f64(row, 7)
-            .or_else(|| col_f64(row, 5))
+        let started_at = col_f64(row, 5).unwrap_or(0.0);
+        let last_at = col_f64(row, 8)
+            .or_else(|| col_f64(row, 6))
             .unwrap_or(started_at);
         Ok(SessionSummaryRow {
             id: col_text(row, 0).unwrap_or_default(),
             group: Group::from_row(col_text(row, 1), col_text(row, 2)),
-            title: non_empty(col_text(row, 3)),
+            source: non_empty(col_text(row, 3)),
+            title: non_empty(col_text(row, 4)),
             started_at,
             last_at: last_at.max(started_at),
-            message_count: usize::try_from(col_i64(row, 6).unwrap_or(0)).unwrap_or(0),
-            has_tool_use: col_i64(row, 8).unwrap_or(0) != 0,
-            first_user: non_empty(col_text(row, 9)),
+            message_count: usize::try_from(col_i64(row, 7).unwrap_or(0)).unwrap_or(0),
+            has_tool_use: col_i64(row, 9).unwrap_or(0) != 0,
+            first_user: non_empty(col_text(row, 10)),
         })
     };
-    let rows = match param {
-        Some(p) => stmt.query_map([p], map_row),
-        None => stmt.query_map([], map_row),
-    }
-    .map_err(|e| e.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], map_row)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     Ok(rows.into_iter().filter(|r| !r.id.is_empty()).collect())
 }
 
@@ -646,7 +696,7 @@ fn scan_store(store: &Store, conn: &Connection) -> Result<Vec<ClaudeProject>, St
         last: f64,
     }
     let mut groups: BTreeMap<Group, Acc> = BTreeMap::new();
-    for row in session_rows(conn, &schema, None)? {
+    for row in session_rows(conn, &schema)? {
         let acc = groups.entry(row.group).or_default();
         acc.sessions += 1;
         acc.messages += row.message_count;
@@ -659,9 +709,9 @@ fn scan_store(store: &Store, conn: &Connection) -> Result<Vec<ClaudeProject>, St
             let path = project_path(&store.key, &group);
             let actual_path = match &group {
                 Group::Dir(dir) => dir.clone(),
-                // No folder: the bucket's own URI keeps it distinct when the
+                // No folder: the profile's own URI keeps it distinct when the
                 // tree merges projects by folder.
-                Group::Source(_) => path.clone(),
+                Group::Profile => path.clone(),
             };
             ClaudeProject {
                 name: project_display_name(&store.key, &group),
@@ -726,7 +776,10 @@ fn load_sessions_conn(
     let schema = Schema::probe(conn)?;
     let project_name = project_display_name(&store.key, group);
 
-    let mut rows = session_rows(conn, &schema, Some(group))?;
+    let mut rows: Vec<_> = session_rows(conn, &schema)?
+        .into_iter()
+        .filter(|row| row.group == *group)
+        .collect();
     rows.sort_by(|a, b| b.last_at.total_cmp(&a.last_at));
     Ok(rows
         .into_iter()
@@ -748,7 +801,9 @@ fn load_sessions_conn(
                 is_renamed: false,
                 provider: Some(PROVIDER.to_string()),
                 storage_type: Some("sqlite".to_string()),
-                entrypoint: None,
+                // The transport that started the session (api_server, discord,
+                // cron, subagent, …) doubles as its entrypoint badge/filter.
+                entrypoint: row.source,
             }
         })
         .collect())
@@ -1180,10 +1235,10 @@ fn search_store(
         )
     };
     let sql = format!(
-        "SELECT s.id, {dir}, {source} FROM sessions s WHERE 1 = 1{prefilter} \
+        "SELECT s.id, {cwd}, {repo} FROM sessions s WHERE 1 = 1{prefilter} \
          ORDER BY s.started_at DESC",
-        dir = schema.group_dir_expr(),
-        source = schema.s("source"),
+        cwd = schema.s("cwd"),
+        repo = schema.s("git_repo_root"),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let bind = |row: &Row<'_>| {
@@ -1289,6 +1344,7 @@ mod tests {
     /// fails.
     struct HermesHome {
         original: Option<std::ffi::OsString>,
+        original_test_home: Option<std::ffi::OsString>,
         _temp: tempfile::TempDir,
         root: PathBuf,
     }
@@ -1298,9 +1354,14 @@ mod tests {
             let temp = tempfile::TempDir::new().unwrap();
             let root = temp.path().to_path_buf();
             let original = std::env::var_os(HERMES_HOME_ENV);
+            let original_test_home = std::env::var_os("CCHV_TEST_HOME");
             std::env::set_var(HERMES_HOME_ENV, &root);
+            // `project_dir` compares against the user's home; keep it inside
+            // the sandbox so tests never resolve a real home directory.
+            std::env::set_var("CCHV_TEST_HOME", root.join("user-home"));
             Self {
                 original,
+                original_test_home,
                 _temp: temp,
                 root,
             }
@@ -1329,6 +1390,10 @@ mod tests {
             match self.original.take() {
                 Some(value) => std::env::set_var(HERMES_HOME_ENV, value),
                 None => std::env::remove_var(HERMES_HOME_ENV),
+            }
+            match self.original_test_home.take() {
+                Some(value) => std::env::set_var("CCHV_TEST_HOME", value),
+                None => std::env::remove_var("CCHV_TEST_HOME"),
             }
         }
     }
@@ -1516,17 +1581,21 @@ mod tests {
         assert_eq!(keys, vec!["default", "profile.coder"]);
 
         let projects = scan_projects().unwrap();
-        assert_eq!(projects.len(), 2, "same cwd in two profiles stays separate");
+        assert_eq!(
+            projects.len(),
+            2,
+            "same folder in two profiles stays separate"
+        );
         let root_project = projects
             .iter()
-            .find(|p| p.path.starts_with("hermes://default::"))
-            .expect("root store project");
+            .find(|p| p.path == "hermes://default::dir:/work/app")
+            .expect("root store work folder");
         let coder_project = projects
             .iter()
-            .find(|p| p.path.starts_with("hermes://profile.coder::"))
-            .expect("profile store project");
+            .find(|p| p.path == "hermes://profile.coder::dir:/work/app")
+            .expect("profile store work folder");
         assert_eq!(root_project.name, "app");
-        assert_eq!(coder_project.name, "app (coder)");
+        assert_eq!(coder_project.name, "app");
         assert_eq!(coder_project.actual_path, "/work/app");
         assert_eq!(coder_project.provider.as_deref(), Some("hermes"));
         assert_eq!(coder_project.storage_type.as_deref(), Some("sqlite"));
@@ -1558,11 +1627,19 @@ mod tests {
         assert_eq!(parsed.group, Group::Dir(r"C:\work\my#app".to_string()));
         assert_eq!(parsed.session_id, "20260101_120000_abcd");
 
-        let bucket = project_path("profile.coder", &Group::Source("telegram".to_string()));
-        let (store, group) = parse_project_path(&bucket).unwrap();
+        let legacy = "hermes://profile.coder::source:telegram";
+        let (store, group) = parse_project_path(legacy).unwrap();
         assert_eq!(store, "profile.coder");
-        assert_eq!(group, Group::Source("telegram".to_string()));
-        assert_eq!(project_name(&bucket), "Hermes (telegram) (coder)");
+        assert_eq!(
+            group,
+            Group::Profile,
+            "old buckets resolve to the profile row"
+        );
+        assert_eq!(project_name(legacy), "coder");
+
+        let profile = project_path("profile.coder", &Group::Profile);
+        assert_eq!(profile, "hermes://profile.coder::all");
+        assert_eq!(project_name(&profile), "coder");
         // A `#` inside the folder name survives both directions.
         assert_eq!(project_name(&project), "my#app");
         assert_eq!(project_name_for_session(&session), "my#app");
@@ -1573,7 +1650,7 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     #[test]
-    fn projects_group_by_cwd_then_repo_root_then_source() {
+    fn projects_are_one_profile_row_plus_genuine_work_folders() {
         let home = HermesHome::new();
         let conn = home.root_db(MODERN_SCHEMA);
         insert_session(&conn, "s-cwd", "cli", Some("/work/app"));
@@ -1584,21 +1661,44 @@ mod tests {
             [],
         )
         .unwrap();
-        // Gateway / cron sessions without a workspace land in a source bucket.
+        // Transports with no workspace stay on the profile row.
         insert_session(&conn, "s-tg", "telegram", None);
         insert_session(&conn, "s-cron", "cron", None);
+        // Incidental directories (the user's home, temp, the Hermes root)
+        // stay on the profile row too.
+        let user_home = std::env::var_os("CCHV_TEST_HOME").unwrap();
+        insert_session(
+            &conn,
+            "s-home",
+            "api_server",
+            Some(&user_home.to_string_lossy()),
+        );
+        insert_session(&conn, "s-tmp", "api_server", Some("/tmp/wikitask"));
+        insert_session(&conn, "s-scratch", "api_server", Some("/tmp/scratch/sweep"));
         // Sessions without any visible messages are not listed.
         insert_session(&conn, "s-empty", "cli", Some("/work/other"));
-        for (i, id) in ["s-cwd", "s-repo", "s-tg", "s-cron"].iter().enumerate() {
+        for (i, id) in [
+            "s-cwd",
+            "s-repo",
+            "s-tg",
+            "s-cron",
+            "s-home",
+            "s-tmp",
+            "s-scratch",
+        ]
+        .iter()
+        .enumerate()
+        {
             insert_message(&conn, id, "user", Some("hi"), 10.0 + i as f64, &[]);
         }
 
         let projects = scan_projects().unwrap();
         let mut names: Vec<_> = projects.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["Hermes (cron)", "Hermes (telegram)", "app"]);
+        assert_eq!(names, vec!["app", "default"]);
 
         let app = projects.iter().find(|p| p.name == "app").unwrap();
+        assert_eq!(app.path, "hermes://default::dir:/work/app");
         assert_eq!(app.session_count, 2);
         assert_eq!(app.message_count, 2);
         assert_eq!(app.actual_path, "/work/app");
@@ -1610,15 +1710,68 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, vec!["s-cwd", "s-repo"]);
 
-        let telegram = projects
+        let profile = projects.iter().find(|p| p.name == "default").unwrap();
+        assert_eq!(profile.path, "hermes://default::all");
+        assert_eq!(profile.session_count, 5);
+        // The profile row keeps its own URI as the folder so the tree never
+        // merges it with a real directory of the same name.
+        assert_eq!(profile.actual_path, profile.path);
+        let sessions = load_sessions(&profile.path, false).unwrap();
+        let mut sources: Vec<_> = sessions
             .iter()
-            .find(|p| p.name == "Hermes (telegram)")
-            .unwrap();
-        // Buckets have no folder; their own URI keeps them distinct in the tree.
-        assert_eq!(telegram.actual_path, telegram.path);
-        let sessions = load_sessions(&telegram.path, false).unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].actual_session_id, "s-tg");
+            .map(|s| (s.actual_session_id.as_str(), s.entrypoint.as_deref()))
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(
+            sources,
+            vec![
+                ("s-cron", Some("cron")),
+                ("s-home", Some("api_server")),
+                ("s-scratch", Some("api_server")),
+                ("s-tg", Some("telegram")),
+                ("s-tmp", Some("api_server")),
+            ]
+        );
+    }
+
+    #[test]
+    fn incidental_directories_are_not_projects() {
+        let home = Path::new("/home/tester");
+        let hermes = Path::new("/home/tester/.hermes");
+        let dir = |raw: &str| project_dir_in(raw, Some(home), Some(hermes));
+
+        // Real workspaces, with or without a trailing slash.
+        assert_eq!(dir("/work/app").as_deref(), Some("/work/app"));
+        assert_eq!(dir("  /work/app/ ").as_deref(), Some("/work/app"));
+        assert_eq!(
+            dir("/home/tester/work/audit-1").as_deref(),
+            Some("/home/tester/work/audit-1")
+        );
+        assert_eq!(
+            dir("/home/tester/.hermes/profiles/jarvis/home/my-project").as_deref(),
+            Some("/home/tester/.hermes/profiles/jarvis/home/my-project")
+        );
+
+        // Incidental: home, ancestors of home, temp, Hermes scaffolding.
+        assert_eq!(dir("/home/tester"), None);
+        assert_eq!(dir("/home"), None);
+        assert_eq!(dir("/"), None);
+        assert_eq!(dir("/tmp"), None);
+        assert_eq!(dir("/tmp/wikitask"), None);
+        assert_eq!(dir("/home/tester/.hermes"), None);
+        assert_eq!(dir("/home/tester/.hermes/profiles"), None);
+        assert_eq!(
+            dir("/home/tester/.hermes/profiles/jarvis/cache/scratch/sweep"),
+            None
+        );
+        assert_eq!(
+            dir("/home/tester/.hermes/kanban/workspaces/t_8fdb005f"),
+            None
+        );
+        assert_eq!(dir("/home/tester/.hermes/profiles/jarvis/home"), None);
+        assert_eq!(dir("relative/work"), None);
+        assert_eq!(dir(""), None);
+        assert_eq!(dir("   "), None);
     }
 
     // ---------------------------------------------------------------------------
@@ -1835,10 +1988,10 @@ mod tests {
             &[("token_count", 42.into())],
         );
 
-        // No cwd column: everything lands in the source bucket.
+        // No cwd column: everything lands on the profile row.
         let projects = scan_projects().unwrap();
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].name, "Hermes (cli)");
+        assert_eq!(projects[0].name, "default");
 
         let sessions = load_sessions(&projects[0].path, false).unwrap();
         assert_eq!(sessions.len(), 1);
@@ -1854,7 +2007,7 @@ mod tests {
 
         let hits = search("old ANSWER", 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].project_name.as_deref(), Some("Hermes (cli)"));
+        assert_eq!(hits[0].project_name.as_deref(), Some("default"));
     }
 
     #[test]
@@ -1979,7 +2132,7 @@ mod tests {
 
         let hits = search("登录", 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].project_name.as_deref(), Some("Hermes (telegram)"));
+        assert_eq!(hits[0].project_name.as_deref(), Some("default"));
 
         // LIKE wildcards are literal, and the limit is honoured.
         assert!(search("%", 10).unwrap().is_empty());

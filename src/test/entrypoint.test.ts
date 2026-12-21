@@ -24,6 +24,17 @@ describe("normalizeEntrypoint", () => {
     expect(normalizeEntrypoint("kimi-code-vscode")).toBe("vscode");
   });
 
+  it("maps Hermes session sources to their own categories", () => {
+    expect(normalizeEntrypoint("api_server")).toBe("api_server");
+    expect(normalizeEntrypoint("discord")).toBe("discord");
+    expect(normalizeEntrypoint("cron")).toBe("cron");
+    expect(normalizeEntrypoint("subagent")).toBe("subagent");
+    expect(normalizeEntrypoint("webhook")).toBe("webhook");
+    expect(normalizeEntrypoint("tool")).toBe("tool");
+    expect(normalizeEntrypoint("oneshot")).toBe("oneshot");
+    expect(normalizeEntrypoint("tui")).toBe("tui");
+  });
+
   it("degrades unknown and missing values to null", () => {
     expect(normalizeEntrypoint("some-future-client")).toBeNull();
     expect(normalizeEntrypoint("")).toBeNull();

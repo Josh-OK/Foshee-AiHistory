@@ -17,7 +17,7 @@ import { ProviderDot } from "./ProviderDot";
 import { getProviderId, getProviderLabel } from "../../../utils/providers";
 import { ProjectSessions } from "./ProjectSessions";
 import { GroupHeader } from "./GroupHeader";
-import { folderKey, isProjectPathUnavailable, isProjectTemporary } from "../../../utils/pathUtils";
+import { folderKey, getParentProjectPath, isProjectPathUnavailable, isProjectTemporary } from "../../../utils/pathUtils";
 
 interface GroupedProjectListProps {
   groupingMode: GroupingStrategy;
@@ -454,14 +454,43 @@ export const GroupedProjectList: React.FC<GroupedProjectListProps> = ({
   }
 
   // Strategy 4: No Grouping (Flat List)
+  // Work folders nested under a parent row (Hermes profiles → folders) are
+  // rendered beneath their parent instead of as top-level rows. A child whose
+  // parent is filtered out (search, provider filter) falls back to top level.
+  const hasParentInList = (project: ClaudeProject): boolean => {
+    const parentPath = getParentProjectPath(project);
+    return parentPath !== null && projects.some((candidate) => candidate.path === parentPath);
+  };
+  const topLevelProjects = projects.filter((project) => !hasParentInList(project));
+  const childrenOf = (parentPath: string): ClaudeProject[] =>
+    projects
+      .filter((project) => getParentProjectPath(project) === parentPath)
+      .sort(
+        (a, b) =>
+          b.session_count - a.session_count || a.name.localeCompare(b.name)
+      );
   const { main: availableProjects, temporary: temporaryProjects, unavailable: unavailableProjects } =
-    partition(projects);
+    partition(topLevelProjects);
 
   return (
     <>
-      {mergeByFolder(availableProjects, selectedProject).map(({ key, lead, siblings }) =>
-        renderProjectWithSessions(lead, "default", 1, siblings, `folder:${key}`)
-      )}
+      {mergeByFolder(availableProjects, selectedProject).map(({ key, lead, siblings }) => {
+        const children = childrenOf(lead.path);
+        return (
+          <React.Fragment key={`folder:${key}`}>
+            {renderProjectWithSessions(lead, "default", 1, siblings, `folder:${key}`)}
+            {children.length > 0 && (
+              <div
+                role="group"
+                aria-label={t("project.workFolders", "Work folders")}
+                className="ml-4 pl-3 border-l-2 border-border"
+              >
+                {children.map((child) => renderProjectWithSessions(child, "default", 2))}
+              </div>
+            )}
+          </React.Fragment>
+        );
+      })}
       {renderBucketGroup("temporary", temporaryProjects)}
       {renderBucketGroup("unavailable", unavailableProjects)}
     </>

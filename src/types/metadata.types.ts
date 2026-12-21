@@ -49,10 +49,23 @@ export type GroupingMode = "none" | "worktree" | "directory" | "time";
 export type SessionSortOrder = "newest" | "oldest";
 
 /**
- * Session source filter — narrows the session list by the originating
- * Claude Code client (the JSONL `entrypoint` field). "all" disables the filter.
+ * Session source filter — narrows the session list by the originating surface
+ * (Claude Code's JSONL `entrypoint`, or a Hermes session's `source`).
+ * "all" disables the filter.
  */
-export type SessionEntrypointFilter = "all" | "cli" | "vscode" | "desktop";
+export type SessionEntrypointFilter =
+  | "all"
+  | "cli"
+  | "vscode"
+  | "desktop"
+  | "api_server"
+  | "discord"
+  | "cron"
+  | "subagent"
+  | "webhook"
+  | "tool"
+  | "oneshot"
+  | "tui";
 
 /** Global user settings */
 export interface UserSettings {

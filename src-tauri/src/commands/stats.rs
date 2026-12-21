@@ -10864,7 +10864,12 @@ mod tests {
                 StatsProvider::Hermes,
                 "hermes://profile.coder::source:telegram"
             ),
-            "Hermes (telegram) (coder)"
+            "coder",
+            "an old source bucket resolves to its profile row"
+        );
+        assert_eq!(
+            resolve_provider_project_name(StatsProvider::Hermes, "hermes://profile.coder::all"),
+            "coder"
         );
     }
 
