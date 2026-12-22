@@ -563,8 +563,8 @@ const RECENT_EDITS_PROVIDER_IDS: readonly ProviderId[] = [
 
 // Keep in sync with `get_session_subagents` in
 // src-tauri/src/commands/session/load.rs: Claude and Qoder `<session>/subagents/`
-// files plus the OpenCode / Kilo / Z Code / Crush / Zed / Copilot provider ids (#560, #643, #761, #848, #855, #853).
-const SUBAGENT_PROVIDER_IDS: readonly ProviderId[] = ["claude", "qoder", "opencode", "kilo", "zcode", "crush", "zed", "copilot"];
+// files plus the OpenCode / Kilo / Z Code / Crush / Hermes / Zed / Copilot provider ids (#560, #643, #761, #848, #855, #853).
+const SUBAGENT_PROVIDER_IDS: readonly ProviderId[] = ["claude", "qoder", "opencode", "kilo", "zcode", "crush", "hermes", "zed", "copilot"];
 
 // Unlike the helpers above, a missing provider counts as Claude: the backend
 // leaves `provider` unset on Claude projects and sessions.

@@ -348,7 +348,7 @@ describe("providers utils", () => {
 
   // Mirrors `get_session_subagents` in src-tauri/src/commands/session/load.rs (#643).
   it("allows subagent lookups only for providers the backend reads", () => {
-    for (const id of ["claude", "qoder", "opencode", "kilo", "zcode", "crush", "zed", "copilot"]) {
+    for (const id of ["claude", "qoder", "opencode", "kilo", "zcode", "crush", "hermes", "zed", "copilot"]) {
       expect(supportsSubagents(id)).toBe(true);
     }
     for (const id of ["ompi", "pi", "gemini", "codex", "forgecode"]) {

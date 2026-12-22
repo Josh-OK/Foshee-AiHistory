@@ -605,6 +605,21 @@ struct SessionSummaryRow {
 fn session_rows(conn: &Connection, schema: &Schema) -> Result<Vec<SessionSummaryRow>, String> {
     let vis = schema.visible();
     let tool_calls = schema.m("tool_calls");
+    // Sub-agent runs (`source = 'subagent'` with a live parent) are not listed
+    // as sessions of their own: the SubAgent panel reads them, through
+    // [`load_child_sessions`], from the session that spawned them.
+    let top_level =
+        if schema.sessions.contains("source") && schema.sessions.contains("parent_session_id") {
+            format!(
+                "WHERE NOT (COALESCE(TRIM({}), '') = 'subagent' \
+             AND COALESCE(TRIM({}), '') <> '' \
+             AND EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id))",
+                schema.s("source"),
+                schema.s("parent_session_id")
+            )
+        } else {
+            String::new()
+        };
     let sql = format!(
         "SELECT * FROM ( \
             SELECT s.id, {cwd} AS cwd, {repo} AS repo, {source} AS source, {title} AS title, \
@@ -616,7 +631,7 @@ fn session_rows(conn: &Connection, schema: &Schema) -> Result<Vec<SessionSummary
                    (SELECT {content} FROM messages m WHERE m.session_id = s.id{vis} \
                           AND m.role = 'user' AND COALESCE(TRIM({content}), '') <> '' \
                           ORDER BY m.timestamp, m.rowid LIMIT 1) AS first_user \
-            FROM sessions s \
+            FROM sessions s {top_level} \
          ) WHERE cnt > 0",
         content = schema.m("content"),
         cwd = schema.s("cwd"),
@@ -807,6 +822,70 @@ fn load_sessions_conn(
             }
         })
         .collect())
+}
+
+/// A sub-agent run (`source = 'subagent'`, `parent_session_id` = its parent):
+/// its id, summarized title, timestamps and visible message count.
+pub struct ChildSession {
+    pub id: String,
+    pub title: String,
+    pub started_at: String,
+    pub last_at: String,
+    pub message_count: usize,
+}
+
+/// The sub-agent runs `session_path` spawned, oldest first. They are not
+/// listed as sessions of their own (see [`session_rows`]); the sub-agent view
+/// in the message panel reads them from the parent. Empty when the schema
+/// predates `parent_session_id`.
+pub fn load_child_sessions(session_path: &str) -> Result<Vec<ChildSession>, String> {
+    let session = parse_session_path(session_path)?;
+    let Some(store) = store_by_key(&session.store, &ScanReport::default()) else {
+        return Ok(Vec::new());
+    };
+    let conn = open_db(&store.db)?;
+    let schema = Schema::probe(&conn)?;
+    if !schema.sessions.contains("parent_session_id") {
+        return Ok(Vec::new());
+    }
+    let vis = schema.visible();
+    let sql = format!(
+        "SELECT s.id, {title}, s.started_at, \
+                COALESCE((SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id{vis}), \
+                         {ended}, s.started_at), \
+                (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id{vis}), \
+                (SELECT {content} FROM messages m WHERE m.session_id = s.id{vis} \
+                       AND m.role = 'user' AND COALESCE(TRIM({content}), '') <> '' \
+                       ORDER BY m.timestamp, m.rowid LIMIT 1) \
+         FROM sessions s \
+         WHERE s.parent_session_id = ?1 AND s.id != ?1 \
+           AND TRIM(COALESCE({source}, '')) = 'subagent' \
+         ORDER BY s.started_at, s.rowid",
+        title = schema.s("title"),
+        ended = schema.s("ended_at"),
+        content = schema.m("content"),
+        source = schema.s("source"),
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([&session.session_id], |row| {
+            let started_at = col_f64(row, 2).unwrap_or(0.0);
+            let last_at = col_f64(row, 3).unwrap_or(started_at);
+            Ok(ChildSession {
+                id: col_text(row, 0).unwrap_or_default(),
+                title: non_empty(col_text(row, 1))
+                    .or_else(|| non_empty(col_text(row, 5)))
+                    .map(|t| summarize(&t))
+                    .unwrap_or_default(),
+                started_at: secs_to_iso(started_at),
+                last_at: secs_to_iso(last_at),
+                message_count: usize::try_from(col_i64(row, 4).unwrap_or(0)).unwrap_or(0),
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().filter(|r| !r.id.is_empty()).collect())
 }
 
 // ============================================================================
@@ -1732,6 +1811,97 @@ mod tests {
                 ("s-tmp", Some("api_server")),
             ]
         );
+    }
+
+    #[test]
+    fn subagent_runs_fold_under_their_parent_session() {
+        let home = HermesHome::new();
+        let conn = home.root_db(MODERN_SCHEMA);
+        insert_session(&conn, "parent", "api_server", Some("/work/app"));
+        insert_session(&conn, "child-1", "subagent", Some("/work/app"));
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'parent', \
+             title = 'Subagent: build the thing' WHERE id = 'child-1'",
+            [],
+        )
+        .unwrap();
+        insert_session(&conn, "child-2", "subagent", Some("/work/app"));
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'parent' WHERE id = 'child-2'",
+            [],
+        )
+        .unwrap();
+        // A continued api_server session also carries a parent id: it is a
+        // session of its own, not a subagent run.
+        insert_session(&conn, "continued", "api_server", Some("/work/app"));
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'parent' WHERE id = 'continued'",
+            [],
+        )
+        .unwrap();
+        // An orphaned run (parent deleted) stays listed rather than vanishing.
+        insert_session(&conn, "orphan", "subagent", None);
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'gone' WHERE id = 'orphan'",
+            [],
+        )
+        .unwrap();
+        for (i, (id, text)) in [
+            ("parent", "hello"),
+            ("child-1", "subagent prompt"),
+            ("child-2", "hello"),
+            ("continued", "hello"),
+            ("orphan", "hello"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert_message(&conn, id, "user", Some(text), 20.0 + i as f64, &[]);
+        }
+
+        let projects = scan_projects().unwrap();
+        let app = projects.iter().find(|p| p.name == "app").unwrap();
+        assert_eq!(
+            app.session_count, 2,
+            "subagent runs are not sessions of the project; the continued session is"
+        );
+        assert_eq!(app.message_count, 2);
+        let profile = projects.iter().find(|p| p.name == "default").unwrap();
+        assert_eq!(
+            profile.session_count, 1,
+            "only the orphaned run is a plain top-level session"
+        );
+
+        let sessions = load_sessions(&app.path, false).unwrap();
+        let ids: Vec<_> = sessions
+            .iter()
+            .map(|s| s.actual_session_id.as_str())
+            .collect();
+        assert!(ids.contains(&"parent") && ids.contains(&"continued"));
+        assert!(!ids.contains(&"child-1") && !ids.contains(&"child-2"));
+        let parent = sessions
+            .iter()
+            .find(|s| s.actual_session_id == "parent")
+            .unwrap();
+        let children = load_child_sessions(&parent.file_path).unwrap();
+        assert_eq!(children.len(), 2, "only source=subagent runs are children");
+        assert_eq!(children[0].id, "child-1");
+        assert_eq!(children[0].title, "Subagent: build the thing");
+        assert_eq!(children[0].message_count, 1);
+        assert_eq!(children[1].id, "child-2");
+        assert_eq!(children[1].title, "hello", "no title: first user message");
+
+        // The child's own session path still reads its transcript, and a leaf
+        // has no children of its own.
+        let child_path = format!("{}#child-1", app.path);
+        assert_eq!(load_messages(&child_path).unwrap().len(), 1);
+        assert!(load_child_sessions(&child_path).unwrap().is_empty());
+
+        // The orphan kept its place in the list as a plain session.
+        let orphan_sessions = load_sessions(&profile.path, false).unwrap();
+        assert_eq!(orphan_sessions.len(), 1);
+        assert_eq!(orphan_sessions[0].actual_session_id, "orphan");
+        assert_eq!(orphan_sessions[0].entrypoint.as_deref(), Some("subagent"));
     }
 
     #[test]

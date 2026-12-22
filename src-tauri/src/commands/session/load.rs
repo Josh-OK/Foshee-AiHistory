@@ -2042,6 +2042,30 @@ fn crush_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
         .collect())
 }
 
+/// Subagent rows for a `hermes://…` parent: the `source = 'subagent'` sessions
+/// its `parent_session_id` names. Each is addressed by its own Hermes session
+/// path (`<project>#<child id>`) so the panel opens it through the same reader
+/// as any session; the child is hidden from the project's session list.
+fn hermes_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
+    let project_path = session_path
+        .rsplit_once('#')
+        .map_or(session_path, |(project, _)| project);
+    Ok(crate::providers::hermes::load_child_sessions(session_path)?
+        .into_iter()
+        .map(|child| SubagentSession {
+            file_path: format!("{project_path}#{}", child.id),
+            tool_use_id: None,
+            agent_id: child.id,
+            message_count: child.message_count,
+            file_size: 0,
+            first_message_time: Some(child.started_at),
+            last_message_time: Some(child.last_at),
+            summary: (!child.title.trim().is_empty()).then_some(child.title),
+            workflow_run_id: None,
+        })
+        .collect())
+}
+
 /// Subagent rows for a `zed://<thread_id>` parent: the threads its
 /// `spawn_agent` calls started (#855), each addressed by its own `zed://` id
 /// so the panel opens it through the same reader as any Zed thread, and
@@ -2104,6 +2128,10 @@ pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentS
 
     if session_path.starts_with("crush://") {
         return crush_subagents(&session_path);
+    }
+
+    if session_path.starts_with("hermes://") {
+        return hermes_subagents(&session_path);
     }
 
     if session_path.starts_with("zed://") {
