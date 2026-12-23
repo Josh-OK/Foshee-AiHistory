@@ -421,6 +421,12 @@ fn project_display_name(store: &str, group: &Group) -> String {
     }
 }
 
+/// Whether `project_path` is a well-formed Hermes project path (a store key
+/// plus a profile, work-folder or legacy-bucket group).
+pub(crate) fn is_valid_project_path(project_path: &str) -> bool {
+    parse_project_path(project_path).is_ok()
+}
+
 /// Display name for a Hermes project path (stats view); the provider name
 /// for unparseable input.
 pub fn project_name(project_path: &str) -> String {

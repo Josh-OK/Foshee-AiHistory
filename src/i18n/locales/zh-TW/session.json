@@ -50,6 +50,7 @@
   "project.clearUnavailable.notMoved_other": "有 {{count}} 個會話未能移動",
   "project.clearUnavailable.refreshFailed": "專案清單未能重新整理，側邊欄可能仍顯示已清理的會話。請重新整理以更新。",
   "project.hide": "隱藏專案",
+  "project.hiddenProjects": "已隱藏的專案",
   "project.main": "主分支",
   "project.notFound": "未找到專案",
   "project.removePattern": "移除模式",

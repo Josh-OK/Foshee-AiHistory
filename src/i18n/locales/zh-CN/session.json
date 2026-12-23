@@ -50,6 +50,7 @@
   "project.clearUnavailable.notMoved_other": "有 {{count}} 个会话未能移动",
   "project.clearUnavailable.refreshFailed": "项目列表未能刷新，侧边栏可能仍显示已清理的会话。请刷新以更新。",
   "project.hide": "隐藏项目",
+  "project.hiddenProjects": "已隐藏的项目",
   "project.main": "主分支",
   "project.notFound": "未找到项目",
   "project.removePattern": "删除模式",

@@ -16,6 +16,7 @@ use tauri::{AppHandle, State};
 /// - absolute filesystem paths (Claude projects)
 /// - `codex://<cwd>` virtual project keys
 /// - `opencode://<project_id>` virtual project keys
+/// - `hermes://<store>::<group>` virtual project keys
 pub(crate) fn validate_project_metadata_key(project_path: &str) -> Result<(), String> {
     if let Some(cwd) = project_path.strip_prefix("codex://") {
         if !cwd.trim().is_empty() {
@@ -29,6 +30,13 @@ pub(crate) fn validate_project_metadata_key(project_path: &str) -> Result<(), St
             return Ok(());
         }
         return Err(format!("Invalid OpenCode project key: {project_path}"));
+    }
+
+    if project_path.starts_with("hermes://") {
+        if crate::providers::hermes::is_valid_project_path(project_path) {
+            return Ok(());
+        }
+        return Err(format!("Invalid Hermes project key: {project_path}"));
     }
 
     let path = Path::new(project_path);
@@ -684,6 +692,9 @@ mod tests {
     fn test_validate_project_metadata_key_virtual_provider_paths() {
         assert!(validate_project_metadata_key("codex:///Users/test/workspace").is_ok());
         assert!(validate_project_metadata_key("opencode://project_123").is_ok());
+        assert!(validate_project_metadata_key("hermes://default::all").is_ok());
+        assert!(validate_project_metadata_key("hermes://profile.coder::all").is_ok());
+        assert!(validate_project_metadata_key("hermes://profile.coder::dir:/work/app").is_ok());
     }
 
     #[test]
@@ -691,5 +702,7 @@ mod tests {
         assert!(validate_project_metadata_key("relative/path").is_err());
         assert!(validate_project_metadata_key("codex://").is_err());
         assert!(validate_project_metadata_key("opencode://../etc").is_err());
+        assert!(validate_project_metadata_key("hermes://").is_err());
+        assert!(validate_project_metadata_key("hermes://profile.bad/name::all").is_err());
     }
 }

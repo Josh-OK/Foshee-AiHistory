@@ -155,6 +155,7 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
   const setFilterScope = useAppStore((state) => state.setSidebarFilterScope);
   const setSidebarFilterResult = useAppStore((state) => state.setSidebarFilterResult);
   const customSessionNames = useAppStore((state) => state.userMetadata.sessions);
+  const projectMetadata = useAppStore((state) => state.userMetadata.projects);
   const [projectSort, setProjectSort] = useState<ProjectSort>(loadProjectSort);
   const searchInputId = React.useId();
 
@@ -334,6 +335,17 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
     [projects, matchesProviderFilter]
   );
 
+  // Projects hidden by the context menu's explicit flag. They leave the tree
+  // and global search, so the Sort and filter menu lists them here to bring
+  // them back.
+  const hiddenProjects = useMemo(
+    () =>
+      projects
+        .filter((project) => projectMetadata[project.actual_path]?.hidden === true)
+        .map((project) => ({ name: project.name, path: project.actual_path })),
+    [projects, projectMetadata]
+  );
+
   // Session names live in each project's session list, so matching them means
   // loading those lists. Only done while a query is typed with session
   // matching on.
@@ -394,8 +406,16 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
     : searchPlaceholder;
 
   const filteredProjects = useMemo(
-    () => projects.filter((p) => matchesProviderFilter(p) && matchesSearch(p)),
-    [projects, matchesProviderFilter, matchesSearch]
+    () =>
+      projects.filter(
+        (p) =>
+          matchesProviderFilter(p) &&
+          matchesSearch(p) &&
+          // A project hidden from its context menu leaves the tree; the Sort
+          // and filter menu's "Hidden projects" list is the way back.
+          !(isProjectHidden?.(p.actual_path) ?? false)
+      ),
+    [projects, matchesProviderFilter, matchesSearch, isProjectHidden]
   );
   // Partial results outside this filter cannot establish that its answer is zero.
   const initialProjectsPending = projectsPending && filteredProjects.length === 0;
@@ -962,6 +982,14 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
                 isDiscovering={isDetectingProviders || isLoadingProjects}
                 filterScope={filterScope}
                 onFilterScopeChange={setFilterScope}
+                hiddenProjects={hiddenProjects}
+                onShowProject={
+                  onUnhideProject
+                    ? (projectPath) => {
+                        onUnhideProject(projectPath);
+                      }
+                    : undefined
+                }
               />
             </div>
             {sessionNameIndex.isIndexing && (

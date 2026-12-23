@@ -108,6 +108,14 @@ const READ_ONLY_ALLOWED_API_PATHS: &[&str] = &[
     "/search_all_providers",
     "/search_messages",
     "/search_session_messages",
+    // Metadata writes: these only touch `user-data.json` (favorites, session
+    // aliases, hidden projects, view settings) — no session or file on disk is
+    // modified. Allowed so the UI's star / hide / settings controls persist on
+    // a read-only server; delete, rename, move, archive and restore stay blocked.
+    "/save_user_metadata",
+    "/update_project_metadata",
+    "/update_session_metadata",
+    "/update_user_settings",
     "/sync_menu_state",
     "/validate_claude_folder",
     "/validate_custom_claude_dir",
@@ -141,13 +149,9 @@ const READ_ONLY_MUTATING_API_PATHS: &[&str] = &[
     "/save_screenshot",
     "/save_settings",
     "/save_unified_preset",
-    "/save_user_metadata",
     "/send_feedback",
     "/start_file_watcher",
     "/stop_file_watcher",
-    "/update_project_metadata",
-    "/update_session_metadata",
-    "/update_user_settings",
     "/write_text_file",
 ];
 
@@ -2234,12 +2238,30 @@ mod tests {
             "/api/delete_session",
             "/api/clear_unavailable_sessions",
             "/api/rename_session_native",
-            "/api/update_user_settings",
             "/api/save_settings",
             "/api/write_text_file",
             "/api/create_archive",
         ] {
             assert!(!is_read_only_allowed_path(path), "{path} should be blocked");
+        }
+    }
+
+    /// The metadata writes only touch `user-data.json`; they stay allowed in
+    /// read-only mode so favorites, session aliases, hidden projects and view
+    /// settings persist from the UI.
+    #[test]
+    fn test_read_only_allows_metadata_writes() {
+        for path in [
+            "/save_user_metadata",
+            "/api/save_user_metadata",
+            "/api/update_project_metadata",
+            "/api/update_session_metadata",
+            "/api/update_user_settings",
+        ] {
+            assert!(
+                is_read_only_allowed_path(path),
+                "{path} should be allowed in read-only mode"
+            );
         }
     }
 

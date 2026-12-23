@@ -54,6 +54,7 @@
   "project.clearUnavailable.notMoved_other": "{{count}} sessions weren't moved",
   "project.clearUnavailable.refreshFailed": "The project list didn't refresh, so the sidebar may still show cleared sessions. Refresh it to update.",
   "project.hide": "Hide project",
+  "project.hiddenProjects": "Hidden projects",
   "project.main": "main",
   "project.notFound": "Project not found",
   "project.removePattern": "Remove pattern",
