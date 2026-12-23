@@ -13,8 +13,25 @@ import type { SidebarFilterScope } from "@/utils/sidebarFilter";
 import type { FullAppStore } from "./types";
 
 const SCOPE_STORAGE_KEY = "projectTree.filterScope";
+const SHOW_HIDDEN_STORAGE_KEY = "projectTree.showHidden";
 
 const DEFAULT_SCOPE: SidebarFilterScope = { matchProjects: true, matchSessions: true };
+
+const loadShowHidden = (): boolean => {
+  try {
+    return localStorage.getItem(SHOW_HIDDEN_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+};
+
+const saveShowHidden = (show: boolean) => {
+  try {
+    localStorage.setItem(SHOW_HIDDEN_STORAGE_KEY, show ? "true" : "false");
+  } catch {
+    // localStorage may be unavailable; the in-memory flag still works.
+  }
+};
 
 const loadScope = (): SidebarFilterScope => {
   try {
@@ -47,6 +64,8 @@ const saveScope = (scope: SidebarFilterScope) => {
 export interface SidebarFilterSliceState {
   sidebarFilterQuery: string;
   sidebarFilterScope: SidebarFilterScope;
+  /** Show projects hidden from their context menu (so Show project is reachable). */
+  showHiddenProjects: boolean;
   /** What the filter currently lets through. Null while the query is empty. */
   sidebarFilterResult: SidebarFilterResult | null;
 }
@@ -74,6 +93,7 @@ export interface SidebarFilterSliceActions {
   setSidebarFilterQuery: (query: string) => void;
   /** Ignored when it would turn both targets off. */
   setSidebarFilterScope: (scope: SidebarFilterScope) => void;
+  setShowHiddenProjects: (show: boolean) => void;
   setSidebarFilterResult: (result: SidebarFilterResult | null) => void;
 }
 
@@ -91,6 +111,7 @@ export const createSidebarFilterSlice: StateCreator<
 > = (set) => ({
   sidebarFilterQuery: "",
   sidebarFilterScope: loadScope(),
+  showHiddenProjects: loadShowHidden(),
   sidebarFilterResult: null,
 
   setSidebarFilterQuery: (query) => set({ sidebarFilterQuery: query }),
@@ -99,6 +120,11 @@ export const createSidebarFilterSlice: StateCreator<
     if (!scope.matchProjects && !scope.matchSessions) return;
     saveScope(scope);
     set({ sidebarFilterScope: scope });
+  },
+
+  setShowHiddenProjects: (show) => {
+    saveShowHidden(show);
+    set({ showHiddenProjects: show });
   },
 
   setSidebarFilterResult: (result) => set({ sidebarFilterResult: result }),

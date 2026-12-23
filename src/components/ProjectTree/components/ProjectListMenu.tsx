@@ -1,6 +1,6 @@
 // src/components/ProjectTree/components/ProjectListMenu.tsx
 import { useTranslation } from "react-i18next";
-import { Clock, Eye, FolderTree, GitBranch, List, RotateCcw, Search, SlidersHorizontal } from "lucide-react";
+import { Clock, FolderTree, GitBranch, List, RotateCcw, Search, SlidersHorizontal } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -41,9 +41,9 @@ interface ProjectListMenuProps {
   /** What the filter box matches: project names, session names, or both. */
   filterScope: SidebarFilterScope;
   onFilterScopeChange: (scope: SidebarFilterScope) => void;
-  /** Projects hidden via the context menu, so they can be shown again. */
-  hiddenProjects?: Array<{ name: string; path: string }>;
-  onShowProject?: (projectPath: string) => void;
+  /** Include projects hidden from their context menu, so they can be shown again. */
+  showHiddenProjects?: boolean;
+  onShowHiddenProjectsChange?: (show: boolean) => void;
 }
 
 const FILTER_TARGETS: ReadonlyArray<{ key: keyof SidebarFilterScope; label: string }> = [
@@ -78,8 +78,8 @@ export function ProjectListMenu({
   isDiscovering,
   filterScope,
   onFilterScopeChange,
-  hiddenProjects = [],
-  onShowProject,
+  showHiddenProjects = false,
+  onShowHiddenProjectsChange,
 }: ProjectListMenuProps) {
   const { t } = useTranslation();
   const filtered = !isAllProvidersSelected;
@@ -148,6 +148,17 @@ export function ProjectListMenu({
             </DropdownMenuCheckboxItem>
           );
         })}
+        {onShowHiddenProjectsChange && (
+          <DropdownMenuCheckboxItem
+            checked={showHiddenProjects}
+            onSelect={(e) => {
+              e.preventDefault();
+              onShowHiddenProjectsChange(!showHiddenProjects);
+            }}
+          >
+            {t("project.showHiddenProjects", "Show hidden projects")}
+          </DropdownMenuCheckboxItem>
+        )}
 
         <DropdownMenuSeparator />
         <DropdownMenuLabel>{t("project.providers")}</DropdownMenuLabel>
@@ -179,29 +190,6 @@ export function ProjectListMenu({
           <Search className="mr-2 w-4 h-4" aria-hidden="true" />
           {isDiscovering ? t("project.discoveringProviders") : t("project.discoverProviders")}
         </DropdownMenuItem>
-
-        {/* Hidden projects: hiding from the context menu would otherwise be a
-            one-way door — hidden rows leave the tree and search, so this is the
-            way back. */}
-        {hiddenProjects.length > 0 && onShowProject && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuLabel>{t("project.hiddenProjects", "Hidden projects")}</DropdownMenuLabel>
-            {hiddenProjects.map((project) => (
-              <DropdownMenuItem
-                key={project.path}
-                onSelect={() => onShowProject(project.path)}
-                title={project.path}
-              >
-                <Eye className="mr-2 w-4 h-4" aria-hidden="true" />
-                <span className="flex-1 truncate">{project.name}</span>
-                <span className="ml-2 text-caption text-muted-foreground">
-                  {t("project.unhide", "Show project")}
-                </span>
-              </DropdownMenuItem>
-            ))}
-          </>
-        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

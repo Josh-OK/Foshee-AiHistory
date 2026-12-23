@@ -50,7 +50,7 @@
   "project.clearUnavailable.notMoved_other": "{{count}}件のセッションを移動できませんでした",
   "project.clearUnavailable.refreshFailed": "プロジェクト一覧を更新できなかったため、サイドバーに整理済みのセッションが残っている可能性があります。更新してください。",
   "project.hide": "プロジェクトを非表示",
-  "project.hiddenProjects": "非表示のプロジェクト",
+  "project.showHiddenProjects": "非表示のプロジェクトを表示",
   "project.main": "メイン",
   "project.notFound": "プロジェクトが見つかりません",
   "project.removePattern": "パターンを削除",

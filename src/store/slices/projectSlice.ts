@@ -1057,14 +1057,16 @@ export const createProjectSlice: StateCreator<
   },
 
   getGroupedProjects: () => {
-    const { projects, userMetadata, isProjectHidden } = get();
+    const { projects, userMetadata, isProjectHidden, showHiddenProjects } = get();
     const settings = userMetadata?.settings;
 
     // Determine effective grouping mode (same logic as getEffectiveGroupingMode)
     const effectiveMode = settings?.groupingMode ?? (settings?.worktreeGrouping ? "worktree" : "none");
 
-    // Filter out hidden projects first (use actual_path for pattern matching)
-    const visibleProjects = projects.filter((p) => !isProjectHidden(p.actual_path));
+    // Filter out hidden projects first (use actual_path for pattern matching),
+    // unless the sidebar's "Show hidden projects" toggle is on.
+    const isHidden = (p: ClaudeProject) => !showHiddenProjects && isProjectHidden(p.actual_path);
+    const visibleProjects = projects.filter((p) => !isHidden(p));
 
     // Only group when worktree mode is active
     if (effectiveMode !== "worktree") {
@@ -1078,7 +1080,7 @@ export const createProjectSlice: StateCreator<
     // Filter hidden children from worktree groups
     const filtered = result.groups.map((group) => ({
       ...group,
-      children: group.children.filter((child) => !isProjectHidden(child.actual_path)),
+      children: group.children.filter((child) => !isHidden(child)),
     }));
 
     // Keep groups with visible children; rescue orphaned parents to ungrouped
@@ -1087,26 +1089,30 @@ export const createProjectSlice: StateCreator<
     const orphanedParents = filtered
       .filter((group) => group.children.length === 0)
       .map((group) => group.parent)
-      .filter((parent) => !isProjectHidden(parent.actual_path));
+      .filter((parent) => !isHidden(parent));
     result.ungrouped = [...result.ungrouped, ...orphanedParents];
 
     return result;
   },
 
   getDirectoryGroupedProjects: () => {
-    const { projects, isProjectHidden } = get();
+    const { projects, isProjectHidden, showHiddenProjects } = get();
 
     // Filter out hidden projects first (use actual_path for pattern matching)
-    const visibleProjects = projects.filter((p) => !isProjectHidden(p.actual_path));
+    const visibleProjects = projects.filter(
+      (p) => showHiddenProjects || !isProjectHidden(p.actual_path)
+    );
 
     return groupProjectsByDirectory(visibleProjects);
   },
 
   getTimeGroupedProjects: () => {
-    const { projects, isProjectHidden } = get();
+    const { projects, isProjectHidden, showHiddenProjects } = get();
 
     // Filter out hidden projects first (use actual_path for pattern matching)
-    const visibleProjects = projects.filter((p) => !isProjectHidden(p.actual_path));
+    const visibleProjects = projects.filter(
+      (p) => showHiddenProjects || !isProjectHidden(p.actual_path)
+    );
 
     return groupProjectsByTime(visibleProjects);
   },

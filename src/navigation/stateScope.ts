@@ -206,6 +206,7 @@ export const STATE_SCOPE: Readonly<Record<string, StateScope>> = {
   // The sidebar's project filter: one sidebar for every tab.
   sidebarFilterQuery: "app",
   sidebarFilterScope: "app",
+  showHiddenProjects: "app",
   sidebarFilterResult: "app",
 };
 

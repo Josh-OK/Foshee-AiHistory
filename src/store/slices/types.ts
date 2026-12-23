@@ -288,6 +288,7 @@ export interface AppStoreState {
   // Sidebar (project explorer) filter state
   sidebarFilterQuery: string;
   sidebarFilterScope: import('../../utils/sidebarFilter').SidebarFilterScope;
+  showHiddenProjects: boolean;
   sidebarFilterResult: import('./sidebarFilterSlice').SidebarFilterResult | null;
 }
 
@@ -583,6 +584,7 @@ export interface AppStoreActions {
   // Sidebar (project explorer) filter actions
   setSidebarFilterQuery: (query: string) => void;
   setSidebarFilterScope: (scope: import('../../utils/sidebarFilter').SidebarFilterScope) => void;
+  setShowHiddenProjects: (show: boolean) => void;
   setSidebarFilterResult: (result: import('./sidebarFilterSlice').SidebarFilterResult | null) => void;
 }
 
