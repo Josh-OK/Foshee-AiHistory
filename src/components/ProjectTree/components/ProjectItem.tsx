@@ -1,6 +1,6 @@
 // src/components/ProjectTree/components/ProjectItem.tsx
 import React from "react";
-import { CircleAlert, ChevronDown, ChevronRight } from "lucide-react";
+import { CircleAlert, ChevronDown, ChevronRight, EyeOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import type { ProjectItemProps } from "../types";
@@ -32,6 +32,7 @@ export const ProjectItem: React.FC<ProjectItemProps> = ({
   providerSiblings = [],
   hasInlineChildren = true,
   reserveTrailingSpace = false,
+  isHidden = false,
 }) => {
   const { t } = useTranslation();
 
@@ -124,11 +125,23 @@ export const ProjectItem: React.FC<ProjectItemProps> = ({
         className={cn(
           "min-w-0 flex-1 truncate",
           isSelected && "font-medium",
-          isWorktree && "text-success"
+          isWorktree && "text-success",
+          isHidden && "text-muted-foreground"
         )}
       >
         {displayName}
       </span>
+
+      {isHidden && (
+        <span
+          data-testid="project-hidden"
+          title={t("project.hiddenBadge", "Hidden project — right-click and choose Unhide project")}
+          className="flex shrink-0 items-center text-muted-foreground"
+        >
+          <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+          <span className="sr-only">{t("project.hiddenBadgeLabel", "Hidden")}</span>
+        </span>
+      )}
 
       {isPathUnavailable && (
         <span

@@ -1054,6 +1054,7 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
                   formatTimeAgo={fmt.relative}
                   inlineSessions={inlineSessions}
                   isSelectionRetained={isSelectionRetained}
+                  isProjectHidden={isProjectHidden}
                 />
               </div>
             )}

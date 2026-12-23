@@ -46,6 +46,8 @@ interface GroupedProjectListProps {
   inlineSessions?: boolean;
   /** An app-level screen is open: the open project is kept context (C3). */
   isSelectionRetained?: boolean;
+  /** True for a project hidden from its context menu (marked on the row). */
+  isProjectHidden?: (projectPath: string) => boolean;
 }
 
 /** Expansion keys of group rows, as opposed to project paths. */
@@ -78,6 +80,7 @@ export const GroupedProjectList: React.FC<GroupedProjectListProps> = ({
   formatTimeAgo,
   inlineSessions = true,
   isSelectionRetained = false,
+  isProjectHidden,
 }) => {
   const { t } = useTranslation();
   const isSelectionMode = useAppStore((s) => s.isSessionSelectionMode);
@@ -179,6 +182,7 @@ export const GroupedProjectList: React.FC<GroupedProjectListProps> = ({
           providerSiblings={providerSiblings}
           hasInlineChildren={inlineSessions}
           reserveTrailingSpace={canSelect}
+          isHidden={isProjectHidden?.(project.actual_path) ?? false}
         />
         {/* Drawn over the row, not inside it: a button inside the tree
             item would nest interactive controls. */}

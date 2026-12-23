@@ -219,7 +219,7 @@ export const ProjectContextMenu: React.FC<ProjectContextMenuProps> = ({
           {isHidden ? (
             <>
               <Eye className="w-4 h-4" />
-              <span>{t("project.unhide", "Show project")}</span>
+              <span>{t("project.unhide", "Unhide project")}</span>
             </>
           ) : (
             <>

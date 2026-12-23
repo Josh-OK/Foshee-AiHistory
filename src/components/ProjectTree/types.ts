@@ -98,6 +98,8 @@ export interface ProjectItemProps {
   hasInlineChildren?: boolean;
   /** Leave room at the right end for a control drawn over the row ("Select"). */
   reserveTrailingSpace?: boolean;
+  /** Hidden from its context menu, shown only because "Show hidden projects" is on. */
+  isHidden?: boolean;
 }
 
 export interface SessionListProps {
