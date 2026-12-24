@@ -69,8 +69,12 @@ const STORE_SEP: &str = "::";
 /// Separates the project path from the session id in a session path.
 const SESSION_SEP: char = '#';
 const GROUP_DIR_PREFIX: &str = "dir:";
-/// Group key of the whole-store project: `hermes://<store>::all`.
+/// Group key of the profile container row: `hermes://<store>::all`.
 const GROUP_PROFILE_KEY: &str = "all";
+/// Group key prefix of an Agent Project row: `hermes://<store>::proj:<id>`.
+const GROUP_PROJ_PREFIX: &str = "proj:";
+/// Group key of the Unfiled bucket: `hermes://<store>::unfiled`.
+const GROUP_UNFILED_KEY: &str = "unfiled";
 /// Legacy bucket prefix. A bucket (`source:<name>`) is now the store's profile
 /// row, so older links, saved tabs and bookmarks still resolve.
 const LEGACY_GROUP_SOURCE_PREFIX: &str = "source:";
@@ -252,28 +256,24 @@ pub fn get_base_path() -> Option<String> {
 /// How sessions are grouped into projects within one store.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
-    /// The whole store: the profile (agent) row. Holds the sessions that ran
-    /// in no genuine workspace folder.
+    /// The profile (agent) container row: `::all`. Holds no sessions of its
+    /// own — they live under its Agent Project rows or Unfiled.
     Profile,
-    /// A genuine workspace directory (`cwd`, else `git_repo_root`); the row is
-    /// nested under the store's profile row by the viewer.
+    /// An Agent Project of that profile: `::proj:<id>` (Hermes `projects.db`).
+    Proj(String),
+    /// Sessions with no Agent Project stamp and no project-folder match: `::unfiled`.
+    Unfiled,
+    /// Legacy working-folder buckets (`cwd`, else `git_repo_root`): `::dir:<path>`.
+    /// Decode-only: kept so old links and saved tabs still resolve; no longer emitted.
     Dir(String),
 }
 
 impl Group {
-    /// A session belongs to its workspace folder when that qualifies as a
-    /// project directory, else to the store's profile row. A blank `cwd`
-    /// falls through to `git_repo_root`.
-    fn from_row(cwd: Option<String>, repo_root: Option<String>) -> Self {
-        cwd.as_deref()
-            .and_then(project_dir)
-            .or_else(|| repo_root.as_deref().and_then(project_dir))
-            .map_or(Self::Profile, Self::Dir)
-    }
-
     fn encode(&self) -> String {
         match self {
             Self::Profile => GROUP_PROFILE_KEY.to_string(),
+            Self::Proj(id) => format!("{GROUP_PROJ_PREFIX}{id}"),
+            Self::Unfiled => GROUP_UNFILED_KEY.to_string(),
             Self::Dir(dir) => format!("{GROUP_DIR_PREFIX}{dir}"),
         }
     }
@@ -282,9 +282,15 @@ impl Group {
         if raw == GROUP_PROFILE_KEY {
             return Some(Self::Profile);
         }
+        if raw == GROUP_UNFILED_KEY {
+            return Some(Self::Unfiled);
+        }
         if let Some(bucket) = raw.strip_prefix(LEGACY_GROUP_SOURCE_PREFIX) {
             // Old source buckets are the profile row now.
             return (!bucket.is_empty()).then_some(Self::Profile);
+        }
+        if let Some(id) = raw.strip_prefix(GROUP_PROJ_PREFIX) {
+            return (!id.is_empty()).then(|| Self::Proj(id.to_string()));
         }
         raw.strip_prefix(GROUP_DIR_PREFIX)
             .filter(|d| !d.is_empty())
@@ -292,17 +298,108 @@ impl Group {
     }
 }
 
-/// The workspace folder a session ran in, or `None` when the recorded
-/// directory is incidental rather than a project: the user's home (or an
-/// ancestor of it), temporary directories, the Hermes root and everything
-/// under it except a profile's own `home/<project>` folders. Relative paths
-/// and filesystem roots are never projects.
-fn project_dir(raw: &str) -> Option<String> {
-    let home = crate::utils::home_dir();
-    let root = hermes_root();
-    project_dir_in(raw, home.as_deref(), root.as_deref())
+/// The Agent Projects (and their folders) of one profile, read from the
+/// profile's `projects.db`. A missing or unreadable store yields an empty
+/// index: every session then falls into Unfiled rather than failing the scan.
+#[derive(Debug, Default, Clone)]
+struct ProjectIndex {
+    /// (id, name) of active Agent Projects.
+    projects: Vec<(String, String)>,
+    /// (folder path, project id) pairs for the cwd fallback.
+    folders: Vec<(String, String)>,
 }
 
+impl ProjectIndex {
+    fn load(store: &Store) -> Self {
+        let path = store.db.with_file_name("projects.db");
+        if !path.is_file() {
+            return Self::default();
+        }
+        let Ok(conn) = Connection::open_with_flags(&path, open_flags()) else {
+            return Self::default();
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(2));
+        let mut index = Self::default();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name FROM projects WHERE COALESCE(archived, 0) = 0 ORDER BY created_at ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    col_text(row, 0).unwrap_or_default(),
+                    col_text(row, 1).unwrap_or_default(),
+                ))
+            }) {
+                index.projects = rows.flatten().filter(|(id, _)| !id.is_empty()).collect();
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT project_id, path FROM project_folders") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    col_text(row, 0).unwrap_or_default(),
+                    col_text(row, 1).unwrap_or_default(),
+                ))
+            }) {
+                index.folders = rows
+                    .flatten()
+                    .filter(|(pid, path)| !pid.is_empty() && !path.trim().is_empty())
+                    .map(|(pid, path)| (path.trim().trim_end_matches(['/', '\\']).to_string(), pid))
+                    .collect();
+            }
+        }
+        index
+    }
+
+    fn name(&self, id: &str) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|(pid, _)| pid == id)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// The Agent Project owning `dir` (the directory itself or below it); the
+    /// longest matching folder wins when projects nest.
+    fn folder_match(&self, dir: &str) -> Option<&str> {
+        let dir = dir.trim().trim_end_matches(['/', '\\']);
+        if dir.is_empty() {
+            return None;
+        }
+        self.folders
+            .iter()
+            .filter(|(folder, _)| {
+                dir == folder
+                    || dir
+                        .strip_prefix(folder.as_str())
+                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+            })
+            .max_by_key(|(folder, _)| folder.len())
+            .map(|(_, pid)| pid.as_str())
+    }
+}
+
+/// A session's group: its Agent Project stamp wins; a null stamp falls back to
+/// the Agent Project owning its cwd (else repo root); anything else is Unfiled.
+fn group_for(
+    project_id: Option<&str>,
+    cwd: Option<&str>,
+    repo_root: Option<&str>,
+    index: &ProjectIndex,
+) -> Group {
+    if let Some(id) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Group::Proj(id.to_string());
+    }
+    for candidate in [cwd, repo_root].into_iter().flatten() {
+        if let Some(pid) = index.folder_match(candidate) {
+            return Group::Proj(pid.to_string());
+        }
+    }
+    Group::Unfiled
+}
+
+/// Whether a directory would qualify as a workspace folder (user's home and
+/// its ancestors, temp dirs, the Hermes root and its scaffolding are
+/// incidental). Grouping no longer infers projects from cwd — see [`group_for`]
+/// and Agent Project folders — but the rule is kept for its regression test.
+#[cfg(test)]
 fn project_dir_in(raw: &str, home: Option<&Path>, hermes_root: Option<&Path>) -> Option<String> {
     let dir = raw.trim();
     if dir.is_empty() {
@@ -403,14 +500,19 @@ fn parse_session_path(path: &str) -> Result<SessionRef, String> {
     })
 }
 
-/// Display name for a project: the profile name for the agent row (the store
-/// key without its `profile.` prefix), the folder name for a work folder.
-fn project_display_name(store: &str, group: &Group) -> String {
+/// Display name for a project: the profile name for the agent container row,
+/// the Agent Project's name for a project row, "Unfiled" for the bucket, or
+/// the folder name for a legacy work-folder row.
+fn project_display_name(store: &str, group: &Group, index: Option<&ProjectIndex>) -> String {
     match group {
         Group::Profile => store
             .strip_prefix(PROFILE_STORE_PREFIX)
             .unwrap_or(store)
             .to_string(),
+        Group::Proj(id) => index
+            .and_then(|i| i.name(id))
+            .map_or_else(|| id.clone(), str::to_string),
+        Group::Unfiled => "Unfiled".to_string(),
         Group::Dir(dir) => dir
             .trim_end_matches(['/', '\\'])
             .rsplit(['/', '\\'])
@@ -422,7 +524,7 @@ fn project_display_name(store: &str, group: &Group) -> String {
 }
 
 /// Whether `project_path` is a well-formed Hermes project path (a store key
-/// plus a profile, work-folder or legacy-bucket group).
+/// plus a profile, project, unfiled or legacy group).
 pub(crate) fn is_valid_project_path(project_path: &str) -> bool {
     parse_project_path(project_path).is_ok()
 }
@@ -432,7 +534,11 @@ pub(crate) fn is_valid_project_path(project_path: &str) -> bool {
 pub fn project_name(project_path: &str) -> String {
     parse_project_path(project_path).map_or_else(
         |_| PROVIDER.to_string(),
-        |(store, group)| project_display_name(&store, &group),
+        |(store, group)| {
+            let index =
+                store_by_key(&store, &ScanReport::default()).map(|s| ProjectIndex::load(&s));
+            project_display_name(&store, &group, index.as_ref())
+        },
     )
 }
 
@@ -440,7 +546,11 @@ pub fn project_name(project_path: &str) -> String {
 pub fn project_name_for_session(session_path: &str) -> String {
     parse_session_path(session_path).map_or_else(
         |_| PROVIDER.to_string(),
-        |r| project_display_name(&r.store, &r.group),
+        |r| {
+            let index =
+                store_by_key(&r.store, &ScanReport::default()).map(|s| ProjectIndex::load(&s));
+            project_display_name(&r.store, &r.group, index.as_ref())
+        },
     )
 }
 
@@ -606,9 +716,13 @@ struct SessionSummaryRow {
 }
 
 /// Per-session rows for one store. The grouping column is classified here
-/// (not in SQL) because whether a directory is a project depends on the
-/// user's home and the Hermes root, not just the column value.
-fn session_rows(conn: &Connection, schema: &Schema) -> Result<Vec<SessionSummaryRow>, String> {
+/// (not in SQL) because it needs the profile's `projects.db` index and the
+/// folder containment rules, not just the column value.
+fn session_rows(
+    conn: &Connection,
+    schema: &Schema,
+    index: &ProjectIndex,
+) -> Result<Vec<SessionSummaryRow>, String> {
     let vis = schema.visible();
     let tool_calls = schema.m("tool_calls");
     // Sub-agent runs (`source = 'subagent'` with a live parent) are not listed
@@ -628,7 +742,8 @@ fn session_rows(conn: &Connection, schema: &Schema) -> Result<Vec<SessionSummary
         };
     let sql = format!(
         "SELECT * FROM ( \
-            SELECT s.id, {cwd} AS cwd, {repo} AS repo, {source} AS source, {title} AS title, \
+            SELECT s.id, {cwd} AS cwd, {repo} AS repo, {project} AS project_id, \
+                   {source} AS source, {title} AS title, \
                    s.started_at, {ended} AS ended_at, \
                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id{vis}) AS cnt, \
                    (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id{vis}) AS last_ts, \
@@ -642,26 +757,35 @@ fn session_rows(conn: &Connection, schema: &Schema) -> Result<Vec<SessionSummary
         content = schema.m("content"),
         cwd = schema.s("cwd"),
         repo = schema.s("git_repo_root"),
+        project = schema.s("project_id"),
         source = schema.s("source"),
         title = schema.s("title"),
         ended = schema.s("ended_at"),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let map_row = |row: &Row<'_>| {
-        let started_at = col_f64(row, 5).unwrap_or(0.0);
-        let last_at = col_f64(row, 8)
-            .or_else(|| col_f64(row, 6))
+        let started_at = col_f64(row, 6).unwrap_or(0.0);
+        let last_at = col_f64(row, 9)
+            .or_else(|| col_f64(row, 7))
             .unwrap_or(started_at);
+        let project_id = col_text(row, 3);
+        let cwd = col_text(row, 1);
+        let repo = col_text(row, 2);
         Ok(SessionSummaryRow {
             id: col_text(row, 0).unwrap_or_default(),
-            group: Group::from_row(col_text(row, 1), col_text(row, 2)),
-            source: non_empty(col_text(row, 3)),
-            title: non_empty(col_text(row, 4)),
+            group: group_for(
+                project_id.as_deref(),
+                cwd.as_deref(),
+                repo.as_deref(),
+                index,
+            ),
+            source: non_empty(col_text(row, 4)),
+            title: non_empty(col_text(row, 5)),
             started_at,
             last_at: last_at.max(started_at),
-            message_count: usize::try_from(col_i64(row, 7).unwrap_or(0)).unwrap_or(0),
-            has_tool_use: col_i64(row, 9).unwrap_or(0) != 0,
-            first_user: non_empty(col_text(row, 10)),
+            message_count: usize::try_from(col_i64(row, 8).unwrap_or(0)).unwrap_or(0),
+            has_tool_use: col_i64(row, 10).unwrap_or(0) != 0,
+            first_user: non_empty(col_text(row, 11)),
         })
     };
     let rows = stmt
@@ -709,6 +833,7 @@ pub(crate) fn scan_projects_reporting(report: &ScanReport) -> Result<Vec<ClaudeP
 
 fn scan_store(store: &Store, conn: &Connection) -> Result<Vec<ClaudeProject>, String> {
     let schema = Schema::probe(conn)?;
+    let index = ProjectIndex::load(store);
 
     #[derive(Default)]
     struct Acc {
@@ -717,12 +842,26 @@ fn scan_store(store: &Store, conn: &Connection) -> Result<Vec<ClaudeProject>, St
         last: f64,
     }
     let mut groups: BTreeMap<Group, Acc> = BTreeMap::new();
-    for row in session_rows(conn, &schema)? {
+    for row in session_rows(conn, &schema, &index)? {
         let acc = groups.entry(row.group).or_default();
         acc.sessions += 1;
         acc.messages += row.message_count;
         acc.last = acc.last.max(row.last_at);
     }
+
+    // The profile row is a container that always exists (its children are the
+    // Agent Projects and the Unfiled bucket); its counts summarise the profile.
+    let total_sessions: usize = groups.values().map(|a| a.sessions).sum();
+    let total_messages: usize = groups.values().map(|a| a.messages).sum();
+    let max_last = groups.values().map(|a| a.last).fold(0.0_f64, f64::max);
+    // Active Agent Projects appear even with no listed sessions yet.
+    for (id, _) in &index.projects {
+        groups.entry(Group::Proj(id.clone())).or_default();
+    }
+    let profile = groups.entry(Group::Profile).or_default();
+    profile.sessions = total_sessions;
+    profile.messages = total_messages;
+    profile.last = max_last;
 
     Ok(groups
         .into_iter()
@@ -732,10 +871,10 @@ fn scan_store(store: &Store, conn: &Connection) -> Result<Vec<ClaudeProject>, St
                 Group::Dir(dir) => dir.clone(),
                 // No folder: the profile's own URI keeps it distinct when the
                 // tree merges projects by folder.
-                Group::Profile => path.clone(),
+                Group::Profile | Group::Unfiled | Group::Proj(_) => path.clone(),
             };
             ClaudeProject {
-                name: project_display_name(&store.key, &group),
+                name: project_display_name(&store.key, &group, Some(&index)),
                 path,
                 actual_path,
                 session_count: acc.sessions,
@@ -795,9 +934,10 @@ fn load_sessions_conn(
     conn: &Connection,
 ) -> Result<Vec<ClaudeSession>, String> {
     let schema = Schema::probe(conn)?;
-    let project_name = project_display_name(&store.key, group);
+    let index = ProjectIndex::load(store);
+    let project_name = project_display_name(&store.key, group, Some(&index));
 
-    let mut rows: Vec<_> = session_rows(conn, &schema)?
+    let mut rows: Vec<_> = session_rows(conn, &schema, &index)?
         .into_iter()
         .filter(|row| row.group == *group)
         .collect();
@@ -1319,17 +1459,27 @@ fn search_store(
             searchable.join(" OR ")
         )
     };
+    let index = ProjectIndex::load(store);
     let sql = format!(
-        "SELECT s.id, {cwd}, {repo} FROM sessions s WHERE 1 = 1{prefilter} \
+        "SELECT s.id, {cwd}, {repo}, {project} FROM sessions s WHERE 1 = 1{prefilter} \
          ORDER BY s.started_at DESC",
         cwd = schema.s("cwd"),
         repo = schema.s("git_repo_root"),
+        project = schema.s("project_id"),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let bind = |row: &Row<'_>| {
+        let project_id = col_text(row, 3);
+        let cwd = col_text(row, 1);
+        let repo = col_text(row, 2);
         Ok((
             col_text(row, 0).unwrap_or_default(),
-            Group::from_row(col_text(row, 1), col_text(row, 2)),
+            group_for(
+                project_id.as_deref(),
+                cwd.as_deref(),
+                repo.as_deref(),
+                &index,
+            ),
         ))
     };
     let sessions = if searchable.is_empty() {
@@ -1345,7 +1495,7 @@ fn search_store(
         if results.len() >= limit {
             break;
         }
-        let project_name = project_display_name(&store.key, &group);
+        let project_name = project_display_name(&store.key, &group, Some(&index));
         let project_path = project_path(&store.key, &group);
         if !filters.matches_project(Some(&project_path), Some(&project_name))
             || !filters.matches_session(&session_id)
@@ -1396,6 +1546,7 @@ mod tests {
             reasoning_tokens INTEGER DEFAULT 0,
             cwd TEXT, git_branch TEXT, git_repo_root TEXT,
             estimated_cost_usd REAL, actual_cost_usd REAL, title TEXT,
+            project_id TEXT,
             archived INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE messages (
@@ -1434,6 +1585,30 @@ mod tests {
         root: PathBuf,
     }
 
+    /// Create (or extend) a profile's `projects.db`: an Agent Project row plus
+    /// its folders. The provider reads these to group sessions under projects.
+    fn seed_agent_project(dir: &Path, id: &str, slug: &str, name: &str, folders: &[&str]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let conn = Connection::open(dir.join("projects.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, slug TEXT, name TEXT, archived INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS project_folders (project_id TEXT, path TEXT, label TEXT, is_primary INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id, slug, name, archived) VALUES (?1, ?2, ?3, 0)",
+            rusqlite::params![id, slug, name],
+        )
+        .unwrap();
+        for folder in folders {
+            conn.execute(
+                "INSERT INTO project_folders(project_id, path) VALUES (?1, ?2)",
+                rusqlite::params![id, folder],
+            )
+            .unwrap();
+        }
+    }
+
     impl HermesHome {
         fn new() -> Self {
             let temp = tempfile::TempDir::new().unwrap();
@@ -1458,6 +1633,12 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             let conn = Connection::open(dir.join(DB_FILE)).unwrap();
             conn.execute_batch(schema).unwrap();
+            // Every test store carries one Agent Project owning `/work/app`, the
+            // conventional fixture workspace — folder fallback then resolves to it.
+            let pdb = dir.join("projects.db");
+            if !pdb.exists() {
+                seed_agent_project(dir, "p_app", "app", "app", &["/work/app"]);
+            }
             conn
         }
 
@@ -1668,20 +1849,20 @@ mod tests {
         let projects = scan_projects().unwrap();
         assert_eq!(
             projects.len(),
-            2,
-            "same folder in two profiles stays separate"
+            4,
+            "each store contributes its profile row, its Agent Project and unfiled rows as needed"
         );
         let root_project = projects
             .iter()
-            .find(|p| p.path == "hermes://default::dir:/work/app")
-            .expect("root store work folder");
+            .find(|p| p.path == "hermes://default::proj:p_app")
+            .expect("root store Agent Project");
         let coder_project = projects
             .iter()
-            .find(|p| p.path == "hermes://profile.coder::dir:/work/app")
-            .expect("profile store work folder");
+            .find(|p| p.path == "hermes://profile.coder::proj:p_app")
+            .expect("profile store Agent Project");
         assert_eq!(root_project.name, "app");
         assert_eq!(coder_project.name, "app");
-        assert_eq!(coder_project.actual_path, "/work/app");
+        assert_eq!(coder_project.actual_path, coder_project.path);
         assert_eq!(coder_project.provider.as_deref(), Some("hermes"));
         assert_eq!(coder_project.storage_type.as_deref(), Some("sqlite"));
 
@@ -1780,13 +1961,13 @@ mod tests {
         let projects = scan_projects().unwrap();
         let mut names: Vec<_> = projects.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["app", "default"]);
+        assert_eq!(names, vec!["Unfiled", "app", "default"]);
 
         let app = projects.iter().find(|p| p.name == "app").unwrap();
-        assert_eq!(app.path, "hermes://default::dir:/work/app");
+        assert_eq!(app.path, "hermes://default::proj:p_app");
         assert_eq!(app.session_count, 2);
         assert_eq!(app.message_count, 2);
-        assert_eq!(app.actual_path, "/work/app");
+        assert_eq!(app.actual_path, app.path);
         let sessions = load_sessions(&app.path, false).unwrap();
         let mut ids: Vec<_> = sessions
             .iter()
@@ -1797,11 +1978,17 @@ mod tests {
 
         let profile = projects.iter().find(|p| p.name == "default").unwrap();
         assert_eq!(profile.path, "hermes://default::all");
-        assert_eq!(profile.session_count, 5);
+        assert_eq!(
+            profile.session_count, 7,
+            "the profile row summarises its children"
+        );
         // The profile row keeps its own URI as the folder so the tree never
         // merges it with a real directory of the same name.
         assert_eq!(profile.actual_path, profile.path);
-        let sessions = load_sessions(&profile.path, false).unwrap();
+        assert!(load_sessions(&profile.path, false).unwrap().is_empty());
+        let unfiled = projects.iter().find(|p| p.name == "Unfiled").unwrap();
+        assert_eq!(unfiled.path, "hermes://default::unfiled");
+        let sessions = load_sessions(&unfiled.path, false).unwrap();
         let mut sources: Vec<_> = sessions
             .iter()
             .map(|s| (s.actual_session_id.as_str(), s.entrypoint.as_deref()))
@@ -1872,11 +2059,13 @@ mod tests {
             "subagent runs are not sessions of the project; the continued session is"
         );
         assert_eq!(app.message_count, 2);
-        let profile = projects.iter().find(|p| p.name == "default").unwrap();
+        let unfiled = projects.iter().find(|p| p.name == "Unfiled").unwrap();
         assert_eq!(
-            profile.session_count, 1,
+            unfiled.session_count, 1,
             "only the orphaned run is a plain top-level session"
         );
+        let unfiled_sessions = load_sessions(&unfiled.path, false).unwrap();
+        assert_eq!(unfiled_sessions[0].actual_session_id, "orphan");
 
         let sessions = load_sessions(&app.path, false).unwrap();
         let ids: Vec<_> = sessions
@@ -1904,7 +2093,7 @@ mod tests {
         assert!(load_child_sessions(&child_path).unwrap().is_empty());
 
         // The orphan kept its place in the list as a plain session.
-        let orphan_sessions = load_sessions(&profile.path, false).unwrap();
+        let orphan_sessions = load_sessions(&unfiled.path, false).unwrap();
         assert_eq!(orphan_sessions.len(), 1);
         assert_eq!(orphan_sessions[0].actual_session_id, "orphan");
         assert_eq!(orphan_sessions[0].entrypoint.as_deref(), Some("subagent"));
@@ -1994,14 +2183,14 @@ mod tests {
             &[],
         );
 
-        let messages = load_messages("hermes://default::dir:/work/app#s-compact").unwrap();
+        let messages = load_messages("hermes://default::proj:p_app#s-compact").unwrap();
         let texts: Vec<_> = messages
             .iter()
             .map(|m| blocks(m)[0]["text"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(texts, vec!["[summary of earlier turns]", "live answer"]);
 
-        let sessions = load_sessions("hermes://default::dir:/work/app", false).unwrap();
+        let sessions = load_sessions("hermes://default::proj:p_app", false).unwrap();
         assert_eq!(sessions[0].message_count, 2);
         assert_eq!(scan_projects().unwrap()[0].message_count, 2);
         assert!(search("zebra", 10).unwrap().is_empty());
@@ -2030,7 +2219,7 @@ mod tests {
             &[("display_kind", text("steer"))],
         );
 
-        let messages = load_messages("hermes://default::dir:/work/app#s-1").unwrap();
+        let messages = load_messages("hermes://default::proj:p_app#s-1").unwrap();
         let texts: Vec<_> = messages
             .iter()
             .map(|m| blocks(m)[0]["text"].as_str().unwrap().to_string())
@@ -2044,7 +2233,7 @@ mod tests {
         let conn = home.root_db(MODERN_SCHEMA);
         seed_tool_session(&conn);
 
-        let sessions = load_sessions("hermes://default::dir:/work/app", false).unwrap();
+        let sessions = load_sessions("hermes://default::proj:p_app", false).unwrap();
         assert_eq!(sessions.len(), 1);
         let session = &sessions[0];
         assert!(session.has_tool_use);
@@ -2131,7 +2320,7 @@ mod tests {
             &[("reasoning", text("only thinking"))],
         );
 
-        let messages = load_messages("hermes://default::dir:/work/app#s-r").unwrap();
+        let messages = load_messages("hermes://default::proj:p_app#s-r").unwrap();
         assert_eq!(messages.len(), 3);
 
         let first = blocks(&messages[0]);
@@ -2164,12 +2353,18 @@ mod tests {
             &[("token_count", 42.into())],
         );
 
-        // No cwd column: everything lands on the profile row.
+        // No cwd or project_id column: everything lands in Unfiled; the profile
+        // container row exists beside it.
         let projects = scan_projects().unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].name, "default");
+        assert_eq!(
+            projects.len(),
+            3,
+            "profile row, the seeded Agent Project, and Unfiled"
+        );
+        assert!(projects.iter().any(|p| p.name == "default"));
+        let unfiled = projects.iter().find(|p| p.name == "Unfiled").unwrap();
 
-        let sessions = load_sessions(&projects[0].path, false).unwrap();
+        let sessions = load_sessions(&unfiled.path, false).unwrap();
         assert_eq!(sessions.len(), 1);
         // No title column: the first user message is the summary.
         assert_eq!(sessions[0].summary.as_deref(), Some("old question"));
@@ -2183,7 +2378,7 @@ mod tests {
 
         let hits = search("old ANSWER", 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].project_name.as_deref(), Some("default"));
+        assert_eq!(hits[0].project_name.as_deref(), Some("Unfiled"));
     }
 
     #[test]
@@ -2207,10 +2402,10 @@ mod tests {
         )
         .unwrap();
 
-        let sessions = load_sessions("hermes://default::dir:/work/app", false).unwrap();
+        let sessions = load_sessions("hermes://default::proj:p_app", false).unwrap();
         assert_eq!(sessions[0].summary.as_deref(), Some("List files"));
 
-        let messages = load_messages("hermes://default::dir:/work/app#s-tools").unwrap();
+        let messages = load_messages("hermes://default::proj:p_app#s-tools").unwrap();
         let with_usage: Vec<_> = messages.iter().filter(|m| m.usage.is_some()).collect();
         assert_eq!(with_usage.len(), 1);
         let last = with_usage[0];
@@ -2242,7 +2437,7 @@ mod tests {
         )
         .unwrap();
 
-        let messages = load_messages("hermes://default::dir:/work/app#s-tools").unwrap();
+        let messages = load_messages("hermes://default::proj:p_app#s-tools").unwrap();
         let costed: Vec<_> = messages.iter().filter(|m| m.cost_usd.is_some()).collect();
         assert_eq!(costed.len(), 1);
         assert_eq!(costed[0].uuid, messages[3].uuid);
@@ -2266,7 +2461,7 @@ mod tests {
         .unwrap();
 
         let stats = crate::commands::stats::get_session_token_stats(
-            "hermes://default::dir:/work/app#s-tools".to_string(),
+            "hermes://default::proj:p_app#s-tools".to_string(),
             None,
             None,
             Some("billing_total".to_string()),
@@ -2285,9 +2480,9 @@ mod tests {
         insert_session(&conn, "s-t", "cli", Some("/work/app"));
         insert_message(&conn, "s-t", "user", Some("hi"), 1788599957.5, &[]);
 
-        let messages = load_messages("hermes://default::dir:/work/app#s-t").unwrap();
+        let messages = load_messages("hermes://default::proj:p_app#s-t").unwrap();
         assert_eq!(messages[0].timestamp, "2026-09-05T09:19:17.500Z");
-        let sessions = load_sessions("hermes://default::dir:/work/app", false).unwrap();
+        let sessions = load_sessions("hermes://default::proj:p_app", false).unwrap();
         assert_eq!(sessions[0].first_message_time, "2026-09-05T09:19:16.250Z");
         assert_eq!(sessions[0].last_message_time, "2026-09-05T09:19:17.500Z");
     }
@@ -2308,7 +2503,7 @@ mod tests {
 
         let hits = search("登录", 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].project_name.as_deref(), Some("default"));
+        assert_eq!(hits[0].project_name.as_deref(), Some("Unfiled"));
 
         // LIKE wildcards are literal, and the limit is honoured.
         assert!(search("%", 10).unwrap().is_empty());
@@ -2321,6 +2516,22 @@ mod tests {
     fn search_hits_carry_scanned_project_path() {
         let home = HermesHome::new();
         let conn = home.root_db(MODERN_SCHEMA);
+        // Two Agent Projects with identical leaf names stay apart: hits carry
+        // the scanned project path, not a bare display name.
+        seed_agent_project(
+            &home.root,
+            "p_ca",
+            "client-a-app",
+            "Client A app",
+            &["/work/client-a/app"],
+        );
+        seed_agent_project(
+            &home.root,
+            "p_cb",
+            "client-b-app",
+            "Client B app",
+            &["/work/client-b/app"],
+        );
         insert_session(&conn, "s-a", "cli", Some("/work/client-a/app"));
         insert_session(&conn, "s-b", "cli", Some("/work/client-b/app"));
         insert_session(&conn, "s-tg", "telegram", None);
@@ -2331,18 +2542,23 @@ mod tests {
         let projects = scan_projects().unwrap();
         let hits = search("needle", 10).unwrap();
         assert_eq!(hits.len(), 3);
-        for project in &projects {
+        for project in projects
+            .iter()
+            .filter(|p| p.session_count > 0 && !p.path.ends_with("::all"))
+        {
             let sessions = load_sessions(&project.path, false).unwrap();
-            assert_eq!(sessions.len(), 1);
-            let hit = hits
-                .iter()
-                .find(|m| m.session_id == sessions[0].actual_session_id)
-                .unwrap();
-            assert_eq!(hit.project_path.as_deref(), Some(project.path.as_str()));
+            assert!(!sessions.is_empty());
+            for session in &sessions {
+                let hit = hits
+                    .iter()
+                    .find(|m| m.session_id == session.actual_session_id)
+                    .unwrap();
+                assert_eq!(hit.project_path.as_deref(), Some(project.path.as_str()));
+            }
         }
         let app_paths: HashSet<_> = projects
             .iter()
-            .filter(|p| p.name == "app")
+            .filter(|p| p.name.starts_with("Client"))
             .map(|p| p.path.as_str())
             .collect();
         assert_eq!(app_paths.len(), 2);
@@ -2374,20 +2590,21 @@ mod tests {
         drop(coder);
         std::fs::write(home.root.join(DB_FILE), "not a database").unwrap();
 
-        // The plain scan skips the broken root store and keeps the profile.
+        // The plain scan skips the broken root store and keeps the profile
+        // (its container row plus its Agent Project).
         let projects = scan_projects().unwrap();
-        assert_eq!(projects.len(), 1);
+        assert_eq!(projects.len(), 2);
 
         let report = ScanReport::default();
         let projects = scan_projects_reporting(&report).unwrap();
-        assert_eq!(projects.len(), 1);
+        assert_eq!(projects.len(), 2);
         let unread = report.into_unread();
         assert_eq!(unread.len(), 1);
         assert!(unread[0].contains(DB_FILE), "{unread:?}");
 
         let report = ScanReport::default();
         let sessions =
-            load_sessions_reporting("hermes://profile.coder::dir:/work/app", &report).unwrap();
+            load_sessions_reporting("hermes://profile.coder::proj:p_app", &report).unwrap();
         assert_eq!(sessions.len(), 1);
         assert!(report.is_empty());
     }
@@ -2414,5 +2631,59 @@ mod tests {
             [],
         );
         assert!(write.is_err(), "a Hermes store must never be written");
+    }
+
+    #[test]
+    fn agent_project_stamp_wins_then_folder_fallback_then_unfiled() {
+        let home = HermesHome::new();
+        let conn = home.root_db(MODERN_SCHEMA);
+        // A second Agent Project owning /work/app.
+        seed_agent_project(&home.root, "p_fin", "finance", "Finance", &["/work/app"]);
+        // Stamped session: its Agent Project wins over its cwd.
+        insert_session(&conn, "s-stamped", "api_server", None);
+        conn.execute(
+            "UPDATE sessions SET project_id = 'p_fin' WHERE id = 's-stamped'",
+            [],
+        )
+        .unwrap();
+        // Unstamped session in a project folder: folder fallback resolves it.
+        insert_session(&conn, "s-folder", "cron", Some("/work/app/sub"));
+        // Unstamped with no matching folder: Unfiled.
+        insert_session(&conn, "s-loose", "discord", None);
+        for (i, id) in ["s-stamped", "s-folder", "s-loose"].iter().enumerate() {
+            insert_message(&conn, id, "user", Some("hi"), 30.0 + i as f64, &[]);
+        }
+
+        let projects = scan_projects().unwrap();
+        assert!(
+            projects.iter().all(|p| !p.path.contains("::dir:")),
+            "legacy folder rows are retired"
+        );
+        let finance = projects
+            .iter()
+            .find(|p| p.path == "hermes://default::proj:p_fin")
+            .expect("Agent Project row");
+        assert_eq!(finance.name, "Finance");
+        assert_eq!(finance.session_count, 2, "stamped + folder fallback");
+        let ids: Vec<_> = load_sessions(&finance.path, false)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.actual_session_id)
+            .collect();
+        assert!(ids.contains(&"s-stamped".to_string()) && ids.contains(&"s-folder".to_string()));
+
+        let unfiled = projects.iter().find(|p| p.name == "Unfiled").unwrap();
+        assert_eq!(unfiled.session_count, 1);
+        assert_eq!(
+            load_sessions(&unfiled.path, false).unwrap()[0].actual_session_id,
+            "s-loose"
+        );
+
+        let profile = projects
+            .iter()
+            .find(|p| p.path == "hermes://default::all")
+            .unwrap();
+        assert_eq!(profile.session_count, 3);
+        assert!(load_sessions(&profile.path, false).unwrap().is_empty());
     }
 }

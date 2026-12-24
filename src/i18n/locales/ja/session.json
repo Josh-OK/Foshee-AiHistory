@@ -15,7 +15,7 @@
   "project.explorer": "エクスプローラー",
   "project.globalStatsDescription": "すべてのプロジェクトの概要",
   "project.groupingDirectory": "ディレクトリ別",
-  "project.workFolders": "ワークフォルダー",
+  "project.workFolders": "エージェントプロジェクト",
   "project.groupingNone": "リスト",
   "project.groupingTime": "時間別",
   "project.groupingWorktree": "ワークツリー別",

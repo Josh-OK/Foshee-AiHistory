@@ -15,7 +15,7 @@
   "project.explorer": "탐색기",
   "project.globalStatsDescription": "모든 프로젝트 개요",
   "project.groupingDirectory": "디렉토리별",
-  "project.workFolders": "작업 폴더",
+  "project.workFolders": "에이전트 프로젝트",
   "project.groupingNone": "목록",
   "project.groupingTime": "시간별",
   "project.groupingWorktree": "워크트리별",

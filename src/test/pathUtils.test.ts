@@ -4,6 +4,7 @@ import {
   folderKey,
   getCompactParentPath,
   getDisplayPathParts,
+  getParentProjectPath,
   getPathLeaf,
   isProjectPathUnavailable,
   isProjectTemporary,
@@ -273,5 +274,27 @@ describe("folderKey (#833)", () => {
     expect(folderKey("/Users/me/App/")).toBe("/Users/me/App");
     expect(folderKey("/Users/me/App")).not.toBe(folderKey("/Users/me/app"));
     expect(folderKey("/")).toBe("/");
+  });
+});
+
+describe("getParentProjectPath (Hermes Agent Projects)", () => {
+  it("nests an Agent Project and the Unfiled bucket under the profile row", () => {
+    expect(
+      getParentProjectPath({ path: "hermes://profile.app-developer::proj:p_abc", provider: "hermes" })
+    ).toBe("hermes://profile.app-developer::all");
+    expect(
+      getParentProjectPath({ path: "hermes://default::unfiled", provider: "hermes" })
+    ).toBe("hermes://default::all");
+    // Legacy work-folder paths still resolve for saved links.
+    expect(
+      getParentProjectPath({ path: "hermes://default::dir:/work/app", provider: "hermes" })
+    ).toBe("hermes://default::all");
+    // The profile row itself is top-level.
+    expect(
+      getParentProjectPath({ path: "hermes://default::all", provider: "hermes" })
+    ).toBeNull();
+    expect(
+      getParentProjectPath({ path: "hermes://default::proj:p_a", provider: "claude" })
+    ).toBeNull();
   });
 });

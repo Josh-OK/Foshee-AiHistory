@@ -32,9 +32,11 @@ export function folderKey(path: string): string {
 }
 
 /**
- * Parent project path for providers that nest projects: a Hermes work folder
- * (`hermes://<store>::dir:<folder>`) sits under its profile row
- * (`hermes://<store>::all`). `null` for top-level projects.
+ * Parent project path for providers that nest projects under their agent row:
+ * a Hermes Agent Project (`hermes://<store>::proj:<id>`) and the Unfiled
+ * bucket (`hermes://<store>::unfiled`) sit under the profile row
+ * (`hermes://<store>::all`), as did the legacy work folders (`::dir:<path>`).
+ * `null` for top-level projects.
  */
 export function getParentProjectPath(project: {
   path: string;
@@ -42,8 +44,11 @@ export function getParentProjectPath(project: {
 }): string | null {
   if (project.provider !== "hermes") return null;
   if (!project.path.startsWith("hermes://")) return null;
-  const dirMarker = "::dir:";
-  const markerAt = project.path.indexOf(dirMarker);
+  const markerAt = Math.max(
+    project.path.indexOf("::proj:"),
+    project.path.indexOf("::unfiled"),
+    project.path.indexOf("::dir:")
+  );
   if (markerAt === -1) return null;
   return `${project.path.slice(0, markerAt)}::all`;
 }

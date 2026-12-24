@@ -466,13 +466,19 @@ export const GroupedProjectList: React.FC<GroupedProjectListProps> = ({
     return parentPath !== null && projects.some((candidate) => candidate.path === parentPath);
   };
   const topLevelProjects = projects.filter((project) => !hasParentInList(project));
-  const childrenOf = (parentPath: string): ClaudeProject[] =>
-    projects
+  const childrenOf = (parentPath: string): ClaudeProject[] => {
+    const children = projects
       .filter((project) => getParentProjectPath(project) === parentPath)
       .sort(
         (a, b) =>
           b.session_count - a.session_count || a.name.localeCompare(b.name)
       );
+    // Unfiled always sits last under its agent, whatever its recency.
+    return [
+      ...children.filter((c) => !c.path.endsWith("::unfiled")),
+      ...children.filter((c) => c.path.endsWith("::unfiled")),
+    ];
+  };
   const { main: availableProjects, temporary: temporaryProjects, unavailable: unavailableProjects } =
     partition(topLevelProjects);
 
@@ -486,7 +492,7 @@ export const GroupedProjectList: React.FC<GroupedProjectListProps> = ({
             {children.length > 0 && (
               <div
                 role="group"
-                aria-label={t("project.workFolders", "Work folders")}
+                aria-label={t("project.workFolders", "Agent projects")}
                 className="ml-4 pl-3 border-l-2 border-border"
               >
                 {children.map((child) => renderProjectWithSessions(child, "default", 2))}

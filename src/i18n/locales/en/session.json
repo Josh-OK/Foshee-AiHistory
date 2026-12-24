@@ -15,7 +15,7 @@
   "project.explorer": "Explorer",
   "project.globalStatsDescription": "All projects overview",
   "project.groupingDirectory": "Group by directory",
-  "project.workFolders": "Work folders",
+  "project.workFolders": "Agent projects",
   "project.groupingNone": "Flat list",
   "project.groupingTime": "Group by time",
   "project.groupingWorktree": "Group by worktree",
